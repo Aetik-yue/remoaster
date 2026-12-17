@@ -1,0 +1,27 @@
+[package]
+name = "remoaster-app"
+version = "0.1.0"
+description = "Remoaster — 超低延迟零服务端 P2P 本地同乐软件"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "remoaster_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+remoaster-proto = { path = "../../../crates/remoaster-proto" }
+remoaster-net = { path = "../../../crates/remoaster-net" }
+remoaster-media = { path = "../../../crates/remoaster-media" }
+remoaster-input = { path = "../../../crates/remoaster-input" }
+remoaster-session = { path = "../../../crates/remoaster-session" }
+tauri = { version = "2.13", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

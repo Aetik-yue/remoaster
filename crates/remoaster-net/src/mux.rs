@@ -1,0 +1,319 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use rand::RngCore;
+use remoaster_proto::{
+    AppMessage, CandidateAddr, CandidateKind, MAX_WIRE_PACKET_BYTES, NatType, NetPathKind,
+    WirePacket,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::candidates::collect_local_candidates;
+use crate::crypto::EncryptedChannel;
+use crate::error::NetError;
+use crate::scheduler::{PopDecision, PriorityScheduler};
+use crate::stun::{
+    DEFAULT_STUN_SERVERS, build_binding_request, classify_nat, is_stun_packet,
+    parse_binding_response,
+};
+
+pub fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+#[derive(Debug, Clone)]
+pub struct StunProbeReport {
+    pub nat_type: NatType,
+    pub mapped_addrs: Vec<SocketAddr>,
+    pub candidates: Vec<CandidateAddr>,
+}
+
+/// Multiplexed IPv4 + optional IPv6 UDP socket sharing local ports across STUN probing,
+/// UDP hole punching, Noise handshakes, and prioritized encrypted media/input frames.
+pub struct MuxUdpSocket {
+    v4: Arc<UdpSocket>,
+    v6: Option<Arc<UdpSocket>>,
+    v4_port: u16,
+    v6_port: Option<u16>,
+    pending_stun: Arc<Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>>,
+}
+
+impl MuxUdpSocket {
+    pub fn bind(preferred_port: u16) -> Result<Self, NetError> {
+        let v4_std = bind_udp_v4(preferred_port).or_else(|_| bind_udp_v4(0))?;
+        let v4_port = v4_std.local_addr()?.port();
+        let v4 = Arc::new(UdpSocket::from_std(v4_std)?);
+
+        let (v6, v6_port) = match bind_udp_v6(v4_port).or_else(|_| bind_udp_v6(0)) {
+            Ok(sock6) => {
+                let p6 = sock6.local_addr().ok().map(|a| a.port());
+                match UdpSocket::from_std(sock6) {
+                    Ok(u6) => (Some(Arc::new(u6)), p6),
+                    Err(_) => (None, None),
+                }
+            }
+            Err(_) => (None, None),
+        };
+
+        Ok(Self {
+            v4,
+            v6,
+            v4_port,
+            v6_port,
+            pending_stun: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn local_v4_port(&self) -> u16 {
+        self.v4_port
+    }
+
+    pub fn local_v6_port(&self) -> Option<u16> {
+        self.v6_port
+    }
+
+    pub async fn send_to(&self, addr: SocketAddr, data: &[u8]) -> Result<usize, NetError> {
+        match addr {
+            SocketAddr::V4(_) => Ok(self.v4.send_to(data, addr).await?),
+            SocketAddr::V6(_) => {
+                if let Some(ref s6) = self.v6 {
+                    Ok(s6.send_to(data, addr).await?)
+                } else {
+                    Err(NetError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "IPv6 UDP socket unavailable",
+                    )))
+                }
+            }
+        }
+    }
+
+    pub fn spawn_reader(&self, out_tx: mpsc::Sender<(SocketAddr, WirePacket)>) {
+        let v4 = Arc::clone(&self.v4);
+        let stun_map = Arc::clone(&self.pending_stun);
+        let tx4 = out_tx.clone();
+        tokio::spawn(async move {
+            read_socket_loop(v4, stun_map, tx4).await;
+        });
+
+        if let Some(ref v6) = self.v6 {
+            let v6_clone = Arc::clone(v6);
+            let stun_map = Arc::clone(&self.pending_stun);
+            tokio::spawn(async move {
+                read_socket_loop(v6_clone, stun_map, out_tx).await;
+            });
+        }
+    }
+
+    /// Queries up to 3 STUN servers concurrently on the shared IPv4 socket within `timeout`.
+    /// Never fails if offline: falls back gracefully to LAN/VirtualLAN/IPv6 candidates.
+    pub async fn probe_candidates(
+        &self,
+        stun_servers: &[String],
+        timeout: Duration,
+    ) -> StunProbeReport {
+        let local_cands = collect_local_candidates(self.v4_port, self.v6_port);
+        let local_addrs: Vec<SocketAddr> = local_cands.iter().map(|c| c.addr).collect();
+
+        let servers: Vec<String> = if stun_servers.is_empty() {
+            DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            stun_servers.to_vec()
+        };
+
+        let mut waiters = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        for server in servers.into_iter().take(3) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if let Ok(Ok(mut addrs)) = tokio::time::timeout(rem, tokio::net::lookup_host(&server)).await
+                && let Some(target) = addrs.find(|a| a.is_ipv4()) {
+                    let mut tx_id = [0u8; 12];
+                    rand::thread_rng().fill_bytes(&mut tx_id);
+                    let req = build_binding_request(tx_id);
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_stun.lock().insert(tx_id, tx);
+                    let _ = self.v4.send_to(&req, target).await;
+                    waiters.push((tx_id, rx));
+                }
+        }
+
+        let mut mapped_addrs = Vec::new();
+        for (tx_id, rx) in waiters {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                self.pending_stun.lock().remove(&tx_id);
+                continue;
+            }
+            if let Ok(Ok(mapped)) = tokio::time::timeout(rem, rx).await {
+                if !mapped_addrs.contains(&mapped) {
+                    mapped_addrs.push(mapped);
+                }
+            } else {
+                self.pending_stun.lock().remove(&tx_id);
+            }
+        }
+
+        let nat_type = classify_nat(&mapped_addrs, &local_addrs);
+        let mut candidates = local_cands;
+        for addr in &mapped_addrs {
+            let cand = CandidateAddr {
+                kind: CandidateKind::StunMapped,
+                addr: *addr,
+            };
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+
+        StunProbeReport {
+            nat_type,
+            mapped_addrs,
+            candidates,
+        }
+    }
+}
+
+async fn read_socket_loop(
+    sock: Arc<UdpSocket>,
+    pending_stun: Arc<Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>>,
+    out_tx: mpsc::Sender<(SocketAddr, WirePacket)>,
+) {
+    let mut buf = vec![0u8; MAX_WIRE_PACKET_BYTES + 128];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((len, src)) => {
+                let slice = &buf[..len];
+                if is_stun_packet(slice) {
+                    if let Some((tx_id, mapped)) = parse_binding_response(slice)
+                        && let Some(waiter) = pending_stun.lock().remove(&tx_id) {
+                            let _ = waiter.send(mapped);
+                        }
+                    continue;
+                }
+                if let Ok(pkt) = WirePacket::decode(slice)
+                    && out_tx.send((src, pkt)).await.is_err() {
+                        break;
+                    }
+            }
+            Err(e) => {
+                // Ignore transient Windows ICMP Port Unreachable errors (WSAECONNRESET = 10054)
+                if e.raw_os_error() == Some(10054)
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn bind_udp_v4(port: u16) -> Result<StdUdpSocket, std::io::Error> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
+fn bind_udp_v6(port: u16) -> Result<StdUdpSocket, std::io::Error> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_only_v6(true)?;
+    sock.set_nonblocking(true)?;
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
+pub fn classify_socket_addr(addr: SocketAddr, from_punch: bool) -> NetPathKind {
+    match addr.ip() {
+        IpAddr::V6(_) => NetPathKind::DirectIpv6,
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                NetPathKind::VirtualLan
+            } else if v4.is_loopback() || v4.is_private() {
+                NetPathKind::Lan
+            } else if from_punch {
+                NetPathKind::StunPunched
+            } else {
+                NetPathKind::DirectIpv4
+            }
+        }
+    }
+}
+
+/// Runs the prioritized outbound loop shared by Host peer links and Guest uplinks.
+pub fn spawn_outbound_loop(
+    session_id: u32,
+    sock: Arc<MuxUdpSocket>,
+    remote_addr: Arc<Mutex<SocketAddr>>,
+    channel: Arc<Mutex<EncryptedChannel>>,
+) -> mpsc::UnboundedSender<AppMessage> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
+    tokio::spawn(async move {
+        let mut sched = PriorityScheduler::default();
+        loop {
+            while let Ok(msg) = rx.try_recv() {
+                sched.enqueue(msg);
+            }
+
+            let now = std::time::Instant::now();
+            match sched.pop_next(now) {
+                PopDecision::Ready(msg) => {
+                    if let Ok(plain) = msg.encode() {
+                        let pkt_bytes = {
+                            let mut ch = channel.lock();
+                            ch.encrypt(&plain).ok().and_then(|(counter, ciphertext)| {
+                                WirePacket::EncryptedFrame {
+                                    session_id,
+                                    counter,
+                                    ciphertext,
+                                }
+                                .encode()
+                                .ok()
+                            })
+                        };
+                        if let Some(bytes) = pkt_bytes {
+                            let addr = *remote_addr.lock();
+                            let _ = sock.send_to(addr, &bytes).await;
+                        }
+                    }
+                }
+                PopDecision::WaitUntil(deadline) => {
+                    let wait_dur = deadline.saturating_duration_since(now);
+                    tokio::select! {
+                        maybe_msg = rx.recv() => {
+                            match maybe_msg {
+                                Some(msg) => sched.enqueue(msg),
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep(wait_dur) => {}
+                    }
+                }
+                PopDecision::Empty => {
+                    match rx.recv().await {
+                        Some(msg) => sched.enqueue(msg),
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+    tx
+}

@@ -1,0 +1,111 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use remoaster_proto::{GamepadState, SeatId, gamepad_bits};
+use remoaster_session::{
+    AudioSourceConfig, CaptureSourceConfig, GuestJoinConfig, HostConfig, QualityPreset,
+    SessionEvent, start_guest_direct, start_host_session,
+};
+use tokio::sync::mpsc;
+
+#[tokio::test]
+async fn full_host_guest_session_video_seat_and_panic_revoke() {
+    let (host_ui_tx, mut host_ui_rx) = mpsc::unbounded_channel();
+    let cfg = HostConfig {
+        room_name: "IntegrationRoom".into(),
+        port: Some(0),
+        pin: Some("8899".into()),
+        capture: CaptureSourceConfig::HeadlessSynthetic,
+        audio: AudioSourceConfig::Disabled,
+        quality: QualityPreset::P720Fps60,
+        bitrate_kbps: 4000,
+        host_occupies_p1: true,
+        enable_fec: true,
+        enable_aimd: true,
+        stun_servers: vec!["127.0.0.1:9".into()],
+    };
+
+    let host = start_host_session(cfg, host_ui_tx).unwrap();
+    let snap = host.snapshot();
+    assert!(snap.running);
+    assert!(snap.requires_pin);
+
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), snap.listen_v4_port);
+
+    let (guest_ui_tx, mut guest_ui_rx) = mpsc::unbounded_channel();
+    let guest_cfg = GuestJoinConfig {
+        nickname: "PlayerTwo".into(),
+        pin: Some("8899".into()),
+        headless: true,
+        ..Default::default()
+    };
+
+    let guest = start_guest_direct(vec![host_addr], guest_cfg, guest_ui_tx)
+        .await
+        .expect("guest should join host session");
+
+    // Wait until Guest receives Seat2 assignment
+    let mut assigned_seat = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(SessionEvent::GuestUpdated(st))) =
+            tokio::time::timeout(Duration::from_millis(200), guest_ui_rx.recv()).await
+            && st.seat.is_some() {
+                assigned_seat = st.seat;
+                break;
+            }
+    }
+    assert_eq!(assigned_seat, Some(SeatId::Seat2));
+
+    // Wait for >= 5 real GPU-encoded H.264 frames reassembled at Guest
+    let frame_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < frame_deadline && guest.frames_received() < 5 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        guest.frames_received() >= 5,
+        "expected >= 5 reassembled H.264 frames, got {}",
+        guest.frames_received()
+    );
+
+    // Guest sends gamepad input cleanly
+    guest.send_test_gamepad(GamepadState {
+        buttons: gamepad_bits::A | gamepad_bits::B,
+        thumb_lx: 12000,
+        ..GamepadState::zeroed()
+    });
+
+    // Find Guest session_id on Host and grant keyboard + mouse, then panic_revoke
+    let guest_sid = host
+        .snapshot()
+        .seats
+        .iter()
+        .find(|s| s.seat == SeatId::Seat2)
+        .and_then(|s| s.guest_session_id)
+        .expect("Seat2 should be occupied by guest");
+
+    host.set_permissions(guest_sid, true, true);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(guest.snapshot().allow_keyboard);
+    assert!(guest.snapshot().allow_mouse);
+
+    host.panic_revoke();
+    let mut saw_panic_event = false;
+    let panic_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < panic_deadline {
+        if let Ok(Some(SessionEvent::PanicRevoked)) =
+            tokio::time::timeout(Duration::from_millis(100), host_ui_rx.recv()).await
+        {
+            saw_panic_event = true;
+            break;
+        }
+    }
+    assert!(saw_panic_event);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!guest.snapshot().allow_keyboard);
+    assert!(!guest.snapshot().allow_mouse);
+
+    guest.disconnect().await;
+    host.stop().await;
+}

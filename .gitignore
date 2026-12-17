@@ -1,0 +1,8 @@
+/target/
+/apps/remoaster-app/node_modules/
+/apps/remoaster-app/dist/
+/apps/remoaster-app/src-tauri/target/
+/apps/remoaster-app/src-tauri/gen/
+**/*.pdb
+*.log
+.DS_Store
