@@ -22,6 +22,7 @@ pub enum SessionError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
+    P720Fps30,
     P720Fps60,
     P720Fps120,
     P1080Fps60,
@@ -30,6 +31,7 @@ pub enum QualityPreset {
 impl QualityPreset {
     pub fn resolution_fps(self) -> (u32, u32, u32, u32) {
         match self {
+            Self::P720Fps30 => (1280, 720, 30, 3_500),
             Self::P720Fps60 => (1280, 720, 60, 6_000),
             Self::P720Fps120 => (1280, 720, 120, 10_000),
             Self::P1080Fps60 => (1920, 1080, 60, 12_000),

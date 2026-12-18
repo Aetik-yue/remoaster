@@ -4,7 +4,7 @@ export type NatType = "Unknown" | "OpenInternet" | "Cone" | "Symmetric";
 
 export type NetPathKind = "Lan" | "VirtualLan" | "DirectIpv6" | "DirectIpv4" | "StunPunched";
 
-export type QualityPreset = "P720Fps60" | "P720Fps120" | "P1080Fps60";
+export type QualityPreset = "P720Fps30" | "P720Fps60" | "P720Fps120" | "P1080Fps60";
 
 export type AudioMuteReason = "Active" | "ProcessExited" | "ManualMute" | "UnsupportedOsFallback";
 

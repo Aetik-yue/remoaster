@@ -43,20 +43,26 @@ export const QUALITY_PRESETS: Array<{
   defaultBitrateKbps: number;
 }> = [
   {
+    value: "P720Fps30",
+    label: "720p 30帧 · 流畅",
+    shortLabel: "720p 30帧",
+    defaultBitrateKbps: 3500,
+  },
+  {
     value: "P720Fps60",
-    label: "720p 60帧",
+    label: "720p 60帧 · 推荐",
     shortLabel: "720p 60帧",
     defaultBitrateKbps: 6000,
   },
   {
     value: "P720Fps120",
-    label: "720p 120帧",
+    label: "720p 120帧 · 高刷",
     shortLabel: "720p 120帧",
     defaultBitrateKbps: 10000,
   },
   {
     value: "P1080Fps60",
-    label: "1080p 60帧",
+    label: "1080p 60帧 · 高清",
     shortLabel: "1080p 60帧",
     defaultBitrateKbps: 12000,
   },

@@ -385,3 +385,50 @@ async fn host_to_guest_sustains_high_fps_over_loopback() {
         "expected smooth high FPS (>= 50 fps over 2s window), got {measured_fps:.1} fps ({delta_frames} frames)"
     );
 }
+
+#[tokio::test]
+async fn quality_preset_720p30_streams_smoothly_at_30fps() {
+    assert_eq!(QualityPreset::P720Fps30.resolution_fps(), (1280, 720, 30, 3_500));
+
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            quality: QualityPreset::P720Fps30,
+            bitrate_kbps: 3500,
+            host_occupies_p1: true,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    let guest = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "Fps30Check".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start_frames = guest.frames_received();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let delta_frames = guest.frames_received().saturating_sub(start_frames);
+    println!("720p30 @ 3.5Mbps loopback measured: {delta_frames} fps");
+
+    guest.disconnect().await;
+    host.stop().await;
+
+    assert!(
+        (25..=34).contains(&delta_frames),
+        "expected ~30 fps for P720Fps30, got {delta_frames} frames in 1s"
+    );
+}

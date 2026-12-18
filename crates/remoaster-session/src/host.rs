@@ -317,7 +317,8 @@ pub fn start_host_session(
 
     tokio::spawn(async move {
         let mut peer_stats: HashMap<SessionId, PeerTelemetryState> = HashMap::new();
-        let mut aimd = AimdController::new(2_000, init_kbps.max(2_000), init_kbps);
+        let min_aimd_kbps = if fps <= 30 { 1_500 } else { 2_000 };
+        let mut aimd = AimdController::new(min_aimd_kbps, init_kbps.max(min_aimd_kbps), init_kbps);
         let mut last_pli_handled = Instant::now() - Duration::from_secs(1);
         let mut audio_seq: u32 = 0;
         let mut prev_opus: Option<Vec<u8>> = None;

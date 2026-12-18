@@ -498,7 +498,8 @@ impl MfH264Encoder {
             if let Some(ref api) = codec_api {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(300u32));
+                let gop_frames = fps.saturating_mul(5).clamp(60, 600);
+                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
                 let _ = api.SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
                     &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),

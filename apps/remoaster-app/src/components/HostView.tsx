@@ -340,23 +340,29 @@ export const HostView: React.FC<HostViewProps> = ({
                 <SegmentedDeck
                   value={quality}
                   onChange={onSelectQuality}
+                  columns={2}
                   options={QUALITY_PRESETS.map((p) => ({
                     value: p.value,
                     label: p.label,
                   }))}
                 />
+                {quality === "P720Fps30" && (
+                  <span className="field-hint">
+                    带宽与编解码占用减半，适合校园网、弱网或核显设备保证稳定流畅
+                  </span>
+                )}
               </div>
 
               <PrecisionSlider
                 label="目标上限码率"
-                min={2000}
+                min={1500}
                 max={15000}
                 step={500}
                 value={bitrateKbps}
                 onChange={setBitrateKbps}
                 formatValue={(v) => `${(v / 1000).toFixed(1)} Mbps`}
                 ticks={[
-                  { value: 2000, label: "2M" },
+                  { value: 1500, label: "1.5M" },
                   { value: 6000, label: "6M" },
                   { value: 10000, label: "10M" },
                   { value: 15000, label: "15M" },

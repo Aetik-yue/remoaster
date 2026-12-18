@@ -15,7 +15,7 @@
   - 全链路采用 **`Noise_XX`（Curve25519 + ChaCha20-Poly1305 + BLAKE2s）** 端到端加密，并支持 4 位房间 PIN 码 PSK 校验。
 - **混合显卡零拷贝硬件管线**
   - 房主端支持 **DXGI Desktop Duplication 整屏采集** 与 **Windows.Graphics.Capture (WGC) 单游戏窗口采集**（防止切屏隐私泄露）。
-  - 通过 **Media Foundation** 自动适配 **NVIDIA NVENC / AMD AMF / Intel QSV**（D3D11 零拷贝直通 -> CPU Staging 硬编 -> Windows 内置软件 H.264 MFT 兜底），支持 `720p60` / `720p120` / `1080p60` 与单编码多路扇出。
+  - 通过 **Media Foundation** 自动适配 **NVIDIA NVENC / AMD AMF / Intel QSV**（D3D11 零拷贝直通 -> CPU Staging 硬编 -> Windows 内置软件 H.264 MFT 兜底），支持 `720p30` / `720p60` / `720p120` / `1080p60` 与单编码多路扇出。
   - 好友端采用独立 **原生 Win32 + D3D11 `FLIP_DISCARD`** 零积压渲染窗，支持硬件解码与可折叠诊断 HUD。
 - **防开黑回声进程级音频**
   - 基于 **WASAPI + Opus 10ms** 低延迟音频流，在 Windows 10 2004+ / Windows 11 上支持 **按进程树抓取游戏声音**，彻底隔离 KOOK / Discord / YY / QQ 语音回声；目标游戏退出时自动静音防泄露。
