@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, Check, Clipboard, Info, X } from "lucide-react";
+import { AlertTriangle, Check, Clipboard, Download, Info, X } from "lucide-react";
 import {
   BackgroundConfig,
   DEFAULT_BACKGROUND_CONFIG,
@@ -42,6 +42,8 @@ import {
   SeatId,
   SessionEvent,
   StunJoinPrepResult,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
 } from "./types";
 import { browserEventToVk, DEFAULT_KEYMAP } from "./vkNames";
 
@@ -98,6 +100,15 @@ export default function App() {
   // Clipboard hint
   const [clipboardTokenHint, setClipboardTokenHint] = useState<string | null>(null);
 
+  // App update state
+  const [appVersion, setAppVersion] = useState("0.1.5");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
+
   const loadDiagnostics = useCallback(async (probeEncoder: boolean) => {
     if (!isTauriRuntime()) return;
     setRefreshingDiag(true);
@@ -137,9 +148,85 @@ export default function App() {
     }
   }, []);
 
+  const handleCheckUpdate = useCallback(async (silent = false) => {
+    if (!isTauriRuntime()) return;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await invoke<UpdateCheckResult>("check_for_updates");
+      setUpdateInfo(res);
+      setAppVersion(res.current_version);
+      if (res.has_update) {
+        if (!silent) {
+          setDismissedUpdateTag(null);
+          setBanner({
+            kind: "info",
+            text: `发现新版本 v${res.latest_version}，可点击一键下载并安装`,
+          });
+        }
+      } else if (!silent) {
+        setBanner({
+          kind: "info",
+          text: `当前已是最新版本 (v${res.current_version})`,
+        });
+      }
+    } catch (err) {
+      const msg = String(err);
+      setUpdateError(msg);
+      if (!silent) {
+        setBanner({ kind: "error", text: msg });
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleOpenReleasePage = useCallback(async (url?: string) => {
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke("open_release_page", { url: url ?? null });
+    } catch (err) {
+      setBanner({ kind: "error", text: `无法打开浏览器: ${String(err)}` });
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!isTauriRuntime() || !updateInfo) return;
+    if (!updateInfo.installer_url) {
+      await handleOpenReleasePage(updateInfo.release_url);
+      return;
+    }
+    setDownloadingUpdate(true);
+    setUpdateError(null);
+    setDownloadProgress({
+      stage: "connecting",
+      downloaded_bytes: 0,
+      total_bytes: updateInfo.installer_size,
+      percent: 0,
+      message: "正在准备下载新版安装包...",
+    });
+    try {
+      await invoke("download_and_install_update", {
+        downloadUrl: updateInfo.installer_url,
+        fileName:
+          updateInfo.installer_name ?? `Remoaster_${updateInfo.latest_version}_x64-setup.exe`,
+        expectedSize: updateInfo.installer_size,
+      });
+    } catch (err) {
+      const msg = String(err);
+      setDownloadingUpdate(false);
+      setDownloadProgress(null);
+      setUpdateError(msg);
+      setBanner({ kind: "error", text: `下载更新失败: ${msg}` });
+    }
+  }, [updateInfo, handleOpenReleasePage]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void loadDiagnostics(true);
+    void invoke<string>("get_app_version")
+      .then((ver) => setAppVersion(ver))
+      .catch(() => {});
     void invoke<KeyboardGamepadMap>("load_saved_keymap")
       .then((km) => setKeymap(km))
       .catch(() => {});
@@ -159,6 +246,17 @@ export default function App() {
       }
     });
 
+    const unlistenProgressPromise = listen<UpdateDownloadProgress>(
+      "update-download-progress",
+      (ev) => {
+        setDownloadProgress(ev.payload);
+      }
+    );
+
+    const autoCheckTimer = window.setTimeout(() => {
+      void handleCheckUpdate(true);
+    }, 1500);
+
     const onFocus = async () => {
       try {
         const text = (await navigator.clipboard.readText()).trim();
@@ -172,10 +270,12 @@ export default function App() {
     window.addEventListener("focus", onFocus);
 
     return () => {
+      window.clearTimeout(autoCheckTimer);
       window.removeEventListener("focus", onFocus);
       void unlistenPromise.then((fn) => fn());
+      void unlistenProgressPromise.then((fn) => fn());
     };
-  }, [loadDiagnostics]);
+  }, [loadDiagnostics, handleCheckUpdate]);
 
   useEffect(() => {
     setResolvedTheme(applyTheme(themePref));
@@ -526,7 +626,11 @@ export default function App() {
   const backdropMediaStyle = buildBackdropMediaStyle(bgConfig, resolvedTheme, customImageUrl);
   const hasCustomBg = backdropMediaStyle !== null;
 
+  const showUpdateStrip =
+    Boolean(updateInfo?.has_update) && dismissedUpdateTag !== updateInfo?.tag_name;
+
   const hasAlerts =
+    showUpdateStrip ||
     (showVigemGuide && diag && !diag.vigem.installed) ||
     (banner !== null && banner.kind !== "info") ||
     clipboardTokenHint !== null;
@@ -546,6 +650,8 @@ export default function App() {
         onSelectTab={handleSelectTab}
         hostStatus={hostStatus}
         guestStatus={guestStatus}
+        appVersion={appVersion}
+        hasUpdate={Boolean(updateInfo?.has_update)}
         onPanicRevoke={() => void invoke("host_panic_revoke")}
         onDisconnectGuest={() => void handleDisconnectGuest()}
       />
@@ -564,6 +670,51 @@ export default function App() {
 
         {hasAlerts && (
           <div className="alert-stack">
+            {showUpdateStrip && updateInfo && (
+              <div className="alert-strip">
+                <span className="alert-strip-msg">
+                  <Download size={15} color="var(--accent)" />
+                  <span>
+                    发现新版本 <strong>v{updateInfo.latest_version}</strong>（当前 v{appVersion}）
+                    {downloadingUpdate && downloadProgress
+                      ? ` · ${downloadProgress.message}${
+                          downloadProgress.percent !== null
+                            ? ` (${downloadProgress.percent.toFixed(0)}%)`
+                            : ""
+                        }`
+                      : "，可直接一键下载并启动安装"}
+                  </span>
+                </span>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={downloadingUpdate}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <Download size={12} />
+                    {downloadingUpdate ? "下载中..." : "立即更新"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleSelectTab("settings")}
+                  >
+                    查看详情
+                  </button>
+                  {!downloadingUpdate && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setDismissedUpdateTag(updateInfo.tag_name)}
+                    >
+                      稍后
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {showVigemGuide && diag && !diag.vigem.installed && (
               <div className="alert-strip warn">
                 <span className="alert-strip-msg">
@@ -769,6 +920,15 @@ export default function App() {
             onSelectImageFile={(file) => void handleSelectImageFile(file)}
             onClearCustomImage={() => void handleClearCustomImage()}
             onResetBackground={handleResetBackground}
+            appVersion={appVersion}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            updateError={updateError}
+            downloadingUpdate={downloadingUpdate}
+            downloadProgress={downloadProgress}
+            onCheckUpdate={() => void handleCheckUpdate(false)}
+            onInstallUpdate={() => void handleInstallUpdate()}
+            onOpenReleasePage={(url) => void handleOpenReleasePage(url)}
           />
         )}
 

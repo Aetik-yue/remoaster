@@ -11,6 +11,8 @@ interface ConsoleRailProps {
   onSelectTab: (tab: TabMode) => void;
   hostStatus: HostStatusSnapshot | null;
   guestStatus: GuestStatusSnapshot | null;
+  appVersion: string;
+  hasUpdate: boolean;
   onPanicRevoke: () => void;
   onDisconnectGuest: () => void;
 }
@@ -21,6 +23,8 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
   onSelectTab,
   hostStatus,
   guestStatus,
+  appVersion,
+  hasUpdate,
   onPanicRevoke,
   onDisconnectGuest,
 }) => {
@@ -80,12 +84,13 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
             type="button"
             className={`nav-item ${tab === "settings" ? "active" : ""}`}
             onClick={() => onSelectTab("settings")}
-            title="设置"
+            title={hasUpdate ? "设置（发现新版本可用）" : "设置"}
           >
             <span className="nav-item-icon">
               <Settings size={16} />
             </span>
             <span className="nav-item-label">设置</span>
+            {hasUpdate && <span className="status-dot accent" />}
           </button>
         </nav>
       </div>
@@ -171,7 +176,9 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
             </div>
           </div>
         ) : (
-          <div className="sidebar-footnote">P2P 零服务端 · 47891</div>
+          <div className="sidebar-footnote">
+            P2P 零服务端 · v{appVersion || "0.1.5"}
+          </div>
         )}
       </div>
     </aside>

@@ -2762,7 +2762,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remoaster-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "parking_lot",
  "remoaster-input",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "remoaster-input"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "parking_lot",
  "remoaster-proto",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "remoaster-media"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crossbeam-channel",
  "opus1",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "remoaster-net"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake2 0.10.6",
  "bytes",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "remoaster-proto"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "remoaster-session"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crossbeam-channel",
  "parking_lot",

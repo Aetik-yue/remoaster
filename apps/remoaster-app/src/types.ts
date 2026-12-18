@@ -194,3 +194,26 @@ export type SessionEvent =
   | { event: "Alert"; payload: string }
   | { event: "PanicRevoked" }
   | { event: "Error"; payload: string };
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string | null;
+  release_url: string;
+  installer_name: string | null;
+  installer_url: string | null;
+  installer_size: number | null;
+  portable_url: string | null;
+}
+
+export interface UpdateDownloadProgress {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  message: string;
+}

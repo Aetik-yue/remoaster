@@ -1,5 +1,13 @@
 import React, { useRef, useState } from "react";
-import { ImagePlus, RotateCcw, Trash2 } from "lucide-react";
+import {
+  Check,
+  Download,
+  ExternalLink,
+  ImagePlus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
 import {
   BACKGROUND_PRESETS,
   BackgroundConfig,
@@ -10,6 +18,7 @@ import {
 } from "../background";
 import { SEAT_COLOR } from "../constants";
 import { ResolvedTheme, ThemePreference } from "../theme";
+import { UpdateCheckResult, UpdateDownloadProgress } from "../types";
 import { PrecisionSlider, SegmentedDeck } from "./HardwareControls";
 
 interface SettingsViewProps {
@@ -22,9 +31,28 @@ interface SettingsViewProps {
   onSelectImageFile: (file: File) => void;
   onClearCustomImage: () => void;
   onResetBackground: () => void;
+  appVersion: string;
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateError: string | null;
+  downloadingUpdate: boolean;
+  downloadProgress: UpdateDownloadProgress | null;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
+  onOpenReleasePage: (url?: string) => void;
 }
 
-/** Application settings view managing theme mode and custom background appearance. */
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(0)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+/** Application settings view managing updates, theme mode, and custom background appearance. */
 export const SettingsView: React.FC<SettingsViewProps> = ({
   themePref,
   resolvedTheme,
@@ -35,6 +63,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSelectImageFile,
   onClearCustomImage,
   onResetBackground,
+  appVersion,
+  updateInfo,
+  checkingUpdate,
+  updateError,
+  downloadingUpdate,
+  downloadProgress,
+  onCheckUpdate,
+  onInstallUpdate,
+  onOpenReleasePage,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -55,7 +92,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="page-header">
         <div>
           <h1 className="page-title">设置</h1>
-          <div className="page-sub">自定义外观主题、软件背景图及磨砂可读性效果</div>
+          <div className="page-sub">检查软件更新，以及自定义外观主题、背景图和磨砂可读性效果</div>
         </div>
 
         <button
@@ -67,6 +104,96 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <RotateCcw size={14} /> 恢复默认背景
         </button>
       </div>
+
+      <section className="surface-box update-card">
+        <div className="surface-head">
+          <div className="row" style={{ gap: 8 }}>
+            <span className="surface-title">软件版本与自动更新</span>
+            <span className="chip mono">当前 v{appVersion || "0.1.5"}</span>
+            {updateInfo?.has_update ? (
+              <span className="chip amber">发现新版本 v{updateInfo.latest_version}</span>
+            ) : updateInfo ? (
+              <span className="chip green">
+                <Check size={11} /> 已是最新
+              </span>
+            ) : null}
+          </div>
+
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdate || downloadingUpdate}
+              onClick={onCheckUpdate}
+            >
+              <RefreshCw size={12} className={checkingUpdate ? "spin-slow" : undefined} />
+              {checkingUpdate ? "正在检查..." : "检查更新"}
+            </button>
+
+            {updateInfo?.has_update && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={downloadingUpdate}
+                onClick={onInstallUpdate}
+              >
+                <Download size={12} />
+                {downloadingUpdate
+                  ? "正在下载更新..."
+                  : updateInfo.installer_size
+                  ? `一键下载并安装 (${formatBytes(updateInfo.installer_size)})`
+                  : "一键下载并安装"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => onOpenReleasePage(updateInfo?.release_url)}
+              title="在浏览器中打开发布页面（也可下载便携版 zip）"
+            >
+              <ExternalLink size={12} /> 发布页
+            </button>
+          </div>
+        </div>
+
+        {downloadingUpdate && downloadProgress && (
+          <div className="update-progress-wrap">
+            <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+              <span>{downloadProgress.message}</span>
+              <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                {formatBytes(downloadProgress.downloaded_bytes)}
+                {downloadProgress.total_bytes
+                  ? ` / ${formatBytes(downloadProgress.total_bytes)}`
+                  : ""}
+                {downloadProgress.percent !== null
+                  ? ` · ${downloadProgress.percent.toFixed(0)}%`
+                  : ""}
+              </span>
+            </div>
+            <div className="update-progress-track">
+              <div
+                className="update-progress-fill"
+                style={{ width: `${Math.min(100, Math.max(4, downloadProgress.percent ?? 12))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {updateError && (
+          <span className="field-hint" style={{ color: "var(--amber, #f59e0b)" }}>
+            {updateError}
+          </span>
+        )}
+
+        {updateInfo?.has_update && updateInfo.release_notes.trim() ? (
+          <div className="update-notes-box">{updateInfo.release_notes.trim()}</div>
+        ) : (
+          <span className="field-hint">
+            启动时自动静默检查 GitHub 最新版本；发现新版本后可直接应用内下载安装包并自动拉起升级，无需手动去网页查找。
+          </span>
+        )}
+      </section>
 
       <div className="workbench-split">
         <section className="workbench-col">

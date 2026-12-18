@@ -1,8 +1,14 @@
+mod updater;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use updater::{
+    RELEASES_PAGE_URL, UpdateCheckResult, check_for_updates_blocking, current_app_version,
+    download_installer_blocking,
+};
 use remoaster_input::{
     KeyboardGamepadMap, VigemDriverStatus, enumerate_connected_xinput_indices, probe_vigem_driver,
 };
@@ -425,6 +431,77 @@ fn open_vigem_releases() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    current_app_version().to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(check_for_updates_blocking)
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    file_name: String,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    let dest_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("remoaster"))
+        .join("updates");
+
+    let app_for_progress = app.clone();
+    let installer_path = tokio::task::spawn_blocking(move || {
+        download_installer_blocking(
+            &download_url,
+            &dest_dir,
+            &file_name,
+            expected_size,
+            |progress| {
+                let _ = app_for_progress.emit("update-download-progress", &progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("下载更新任务异常: {e}"))??;
+
+    // Release active streaming/network resources cleanly before launching installer.
+    stop_active_sessions(&state.host, &state.guest).await;
+
+    std::process::Command::new(&installer_path)
+        .spawn()
+        .map_err(|e| format!("启动安装程序失败: {e}"))?;
+
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn open_release_page(url: Option<String>) -> Result<(), String> {
+    let target = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with(RELEASES_PAGE_URL))
+        .unwrap_or(RELEASES_PAGE_URL);
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", target])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -471,6 +548,10 @@ pub fn run() {
             load_saved_keymap,
             save_keymap,
             open_vigem_releases,
+            get_app_version,
+            check_for_updates,
+            download_and_install_update,
+            open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("error building Remoaster Tauri application");
