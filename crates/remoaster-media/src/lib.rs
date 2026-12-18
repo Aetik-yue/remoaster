@@ -28,6 +28,35 @@ pub use mf_codec::{
 pub use pipeline::{HostVideoPipeline, VideoCaptureMode};
 pub use player_window::{HudStats, MediaGuestPlayer, PlayerWindowEvent};
 
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+/// RAII guard raising Windows multimedia timer resolution to 1 ms while active so
+/// frame pacing, UDP pacing, and input polling avoid the default 15.6 ms sleep granularity.
+pub struct HighResTimerGuard {
+    period_ms: u32,
+}
+
+impl HighResTimerGuard {
+    pub fn activate_1ms() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self { period_ms: 1 }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(self.period_ms);
+        }
+    }
+}
+
 /// Probes the best available H.264 encoder backend (NVENC / AMF / QSV / Software MFT)
 /// on the machine's primary physical display adapter.
 pub fn probe_host_encoder(

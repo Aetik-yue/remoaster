@@ -294,9 +294,25 @@ async fn read_socket_loop(
     }
 }
 
+const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+fn tune_udp_buffers(sock: &Socket) {
+    for size in [UDP_SOCKET_BUFFER_BYTES, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [UDP_SOCKET_BUFFER_BYTES, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 fn bind_udp_v4(port: u16) -> Result<StdUdpSocket, std::io::Error> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    tune_udp_buffers(&sock);
     sock.set_nonblocking(true)?;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     sock.bind(&addr.into())?;
@@ -307,6 +323,7 @@ fn bind_udp_v6(port: u16) -> Result<StdUdpSocket, std::io::Error> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_only_v6(true)?;
+    tune_udp_buffers(&sock);
     sock.set_nonblocking(true)?;
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     sock.bind(&addr.into())?;

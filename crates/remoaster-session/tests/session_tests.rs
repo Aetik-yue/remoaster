@@ -336,3 +336,52 @@ async fn full_room_timeout_reconnect_reclaims_seat_and_rejects_unseated_peer() {
     c.disconnect().await;
     host.stop().await;
 }
+
+#[tokio::test]
+async fn host_to_guest_sustains_high_fps_over_loopback() {
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            quality: QualityPreset::P720Fps60,
+            bitrate_kbps: 8000,
+            host_occupies_p1: true,
+            enable_fec: true,
+            enable_aimd: true,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    let guest = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "FpsBench".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+
+    // Wait briefly for initial handshake + IDR
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start_frames = guest.frames_received();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let delta_frames = guest.frames_received().saturating_sub(start_frames);
+    let measured_fps = delta_frames as f32 / 2.0;
+    println!("720p60 @ 8Mbps loopback measured: {measured_fps:.1} fps ({delta_frames} frames in 2s)");
+
+    guest.disconnect().await;
+    host.stop().await;
+
+    assert!(
+        measured_fps >= 50.0,
+        "expected smooth high FPS (>= 50 fps over 2s window), got {measured_fps:.1} fps ({delta_frames} frames)"
+    );
+}

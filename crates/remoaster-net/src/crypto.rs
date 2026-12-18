@@ -72,41 +72,70 @@ pub fn build_handshake(
     Ok(state)
 }
 
-/// Sliding 64-packet anti-replay window safe under UDP reordering and packet loss.
+/// Sliding 512-packet anti-replay window safe under bursty keyframe UDP reordering and packet loss.
 #[derive(Debug, Default)]
 pub struct ReplayWindow {
     highest: u64,
-    bitmap: u64,
+    bitmap: [u64; 8],
     initialized: bool,
 }
 
 impl ReplayWindow {
+    const WINDOW_BITS: u64 = 512;
+
+    fn get_bit(&self, diff: u64) -> bool {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    fn set_bit(&mut self, diff: u64) {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        self.bitmap[word] |= 1u64 << bit;
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= Self::WINDOW_BITS {
+            self.bitmap = [0u64; 8];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        let mut next = [0u64; 8];
+        for dst in word_shift..8 {
+            let src = dst - word_shift;
+            next[dst] |= self.bitmap[src] << bit_shift;
+            if bit_shift > 0 && src > 0 {
+                next[dst] |= self.bitmap[src - 1] >> (64 - bit_shift);
+            }
+        }
+        self.bitmap = next;
+    }
+
     pub fn check_and_accept(&mut self, counter: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest = counter;
-            self.bitmap = 1;
+            self.bitmap = [0u64; 8];
+            self.bitmap[0] = 1;
             return true;
         }
         if counter > self.highest {
             let shift = counter - self.highest;
-            self.bitmap = if shift >= 64 {
-                1
-            } else {
-                (self.bitmap << shift) | 1
-            };
+            self.shift_left(shift);
             self.highest = counter;
+            self.bitmap[0] |= 1;
             true
         } else {
             let diff = self.highest - counter;
-            if diff >= 64 {
+            if diff >= Self::WINDOW_BITS {
                 return false;
             }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
+            if self.get_bit(diff) {
                 return false;
             }
-            self.bitmap |= mask;
+            self.set_bit(diff);
             true
         }
     }

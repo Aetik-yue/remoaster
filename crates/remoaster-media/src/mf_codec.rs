@@ -185,6 +185,7 @@ struct MftDriver {
     mft: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
     need_input_budget: usize,
+    have_output_budget: usize,
     mft_provides_output: bool,
 }
 
@@ -206,8 +207,30 @@ impl MftDriver {
                 mft,
                 event_gen,
                 need_input_budget: if is_async { 0 } else { usize::MAX },
+                have_output_budget: 0,
                 mft_provides_output: false,
             })
+        }
+    }
+
+    fn record_event_type(&mut self, ty: u32) {
+        if ty == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32 {
+            self.need_input_budget += 1;
+        } else if ty == windows::Win32::Media::MediaFoundation::METransformHaveOutput.0 as u32 {
+            self.have_output_budget += 1;
+        }
+    }
+
+    fn drain_ready_events(&mut self) {
+        let Some(ev_gen) = self.event_gen.clone() else {
+            return;
+        };
+        unsafe {
+            while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                if let Ok(ty) = ev.GetType() {
+                    self.record_event_type(ty);
+                }
+            }
         }
     }
 
@@ -215,6 +238,7 @@ impl MftDriver {
         unsafe {
             if self.event_gen.is_some() {
                 self.need_input_budget = 0;
+                self.have_output_budget = 0;
             }
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             self.mft
@@ -233,21 +257,15 @@ impl MftDriver {
 
     fn feed_input(&mut self, sample: &IMFSample) -> Result<(), MediaError> {
         unsafe {
-            if let Some(ref ev_gen) = self.event_gen {
-                // Drain non-blocking events first
-                while let Ok(ev) = ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                    if let Ok(ty) = ev.GetType()
-                        && ty == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32 {
-                            self.need_input_budget += 1;
-                        }
-                }
+            if let Some(ev_gen) = self.event_gen.clone() {
+                // Drain non-blocking events without dropping METransformHaveOutput
+                self.drain_ready_events();
                 let mut spins = 0;
                 while self.need_input_budget == 0 && spins < 32 {
                     let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE)?;
-                    if let Ok(ty) = ev.GetType()
-                        && ty == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32 {
-                            self.need_input_budget += 1;
-                        }
+                    if let Ok(ty) = ev.GetType() {
+                        self.record_event_type(ty);
+                    }
                     spins += 1;
                 }
                 if self.need_input_budget > 0 {
@@ -263,24 +281,40 @@ impl MftDriver {
         let mut results = Vec::new();
         unsafe {
             if let Some(ev_gen) = self.event_gen.clone() {
-                // Async MFT: pump events until we pull HaveOutput or MFT asks for more input (priming frame)
+                self.drain_ready_events();
+                while self.have_output_budget > 0 {
+                    self.have_output_budget -= 1;
+                    if let Some(s) = self.call_process_output(alloc_size)? {
+                        results.push(s);
+                    }
+                }
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+
+                // Async MFT: wait for output or priming NeedInput
                 for _ in 0..8 {
                     let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE)?;
                     let ty = ev.GetType()?;
-                    if ty == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32 {
-                        self.need_input_budget += 1;
-                        // Stop waiting once it asks for next input and we already checked output
+                    self.record_event_type(ty);
+                    self.drain_ready_events();
+
+                    if self.have_output_budget > 0 {
+                        while self.have_output_budget > 0 {
+                            self.have_output_budget -= 1;
+                            if let Some(s) = self.call_process_output(alloc_size)? {
+                                results.push(s);
+                            }
+                        }
                         if !results.is_empty() {
                             break;
                         }
-                        // Also break on priming frame if no output yet
-                        break;
                     } else if ty
-                        == windows::Win32::Media::MediaFoundation::METransformHaveOutput.0 as u32
-                        && let Some(s) = self.call_process_output(alloc_size)? {
-                            results.push(s);
-                            break;
-                        }
+                        == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32
+                    {
+                        // Priming frame: MFT asked for another input before producing output
+                        break;
+                    }
                 }
             } else {
                 loop {
@@ -646,6 +680,8 @@ pub struct MfH264Decoder {
     height: u32,
     stride: usize,
     frame_idx: u64,
+    output_ring: Vec<(ID3D11Texture2D, u32, u32)>,
+    output_ring_idx: usize,
 }
 
 // SAFETY: Decoder is initialized against a SetMultithreadProtected(true) D3D11 device
@@ -742,6 +778,8 @@ impl MfH264Decoder {
                 height,
                 stride: width as usize,
                 frame_idx: 0,
+                output_ring: Vec::new(),
+                output_ring_idx: 0,
             })
         }
     }
@@ -807,15 +845,27 @@ impl MfH264Decoder {
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         src_tex.GetDesc(&mut desc);
                         let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
-                        let copy_tex = create_texture2d(
-                            &self.device,
-                            desc.Width,
-                            desc.Height,
-                            DXGI_FORMAT_NV12,
-                            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                            D3D11_USAGE_DEFAULT,
-                            D3D11_CPU_ACCESS_FLAG(0),
-                        )?;
+                        if self.output_ring.len() < 3
+                            || self.output_ring[0].1 != desc.Width
+                            || self.output_ring[0].2 != desc.Height
+                        {
+                            self.output_ring.clear();
+                            for _ in 0..3 {
+                                let tex = create_texture2d(
+                                    &self.device,
+                                    desc.Width,
+                                    desc.Height,
+                                    DXGI_FORMAT_NV12,
+                                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                    D3D11_USAGE_DEFAULT,
+                                    D3D11_CPU_ACCESS_FLAG(0),
+                                )?;
+                                self.output_ring.push((tex, desc.Width, desc.Height));
+                            }
+                            self.output_ring_idx = 0;
+                        }
+                        let copy_tex = self.output_ring[self.output_ring_idx].0.clone();
+                        self.output_ring_idx = (self.output_ring_idx + 1) % self.output_ring.len();
                         self.context.CopySubresourceRegion(
                             &copy_tex,
                             0,

@@ -420,3 +420,57 @@ async fn host_shutdown_releases_udp_port_promptly() {
     let rebound = std::net::UdpSocket::bind(("0.0.0.0", port));
     assert!(rebound.is_ok(), "UDP port {port} should be released after shutdown: {rebound:?}");
 }
+
+#[test]
+fn replay_window_accepts_large_keyframe_reordering() {
+    let mut win = ReplayWindow::default();
+    assert!(win.check_and_accept(300));
+    // Packet 100 packets behind highest (within 512-packet window) must still be accepted once
+    assert!(win.check_and_accept(200));
+    assert!(!win.check_and_accept(200));
+    // Packet > 512 behind highest is rejected as stale
+    assert!(win.check_and_accept(1000));
+    assert!(!win.check_and_accept(400));
+}
+
+#[test]
+fn scheduler_resets_burst_with_oversleep_credit_and_evicts_whole_frames() {
+    let mut sched = PriorityScheduler::default();
+    let t0 = Instant::now();
+
+    for i in 0..30u16 {
+        sched.enqueue(AppMessage::VideoSlice(VideoSlicePacket {
+            frame_id: 1,
+            codec: VideoCodec::H264,
+            is_keyframe: false,
+            capture_ts_us: 1000,
+            slice_index: i,
+            total_slices: 30,
+            payload: vec![1; 100],
+        }));
+    }
+
+    // First burst of 5 pops immediately, 6th waits
+    for _ in 0..5 {
+        assert!(matches!(sched.pop_next(t0), PopDecision::Ready(_)));
+    }
+    let deadline = match sched.pop_next(t0) {
+        PopDecision::WaitUntil(d) => d,
+        other => panic!("expected WaitUntil, got {other:?}"),
+    };
+
+    // Simulate a 1.5ms OS timer oversleep after deadline -> should credit a multi-packet burst
+    // instead of stalling on every single packet.
+    let t1 = deadline + Duration::from_micros(1200);
+    let mut burst_count = 0;
+    loop {
+        match sched.pop_next(t1) {
+            PopDecision::Ready(_) => burst_count += 1,
+            PopDecision::WaitUntil(_) | PopDecision::Empty => break,
+        }
+    }
+    assert!(
+        burst_count >= 15,
+        "expected >= 15 slices after oversleep credit, got {burst_count}"
+    );
+}

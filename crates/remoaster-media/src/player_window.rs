@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
@@ -11,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_FLAG,
@@ -25,9 +26,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
@@ -45,8 +46,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ClipCursor, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, HMENU, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
+    GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, HMENU, IDC_ARROW,
+    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowLongW,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowCursor, ShowWindow, TranslateMessage,
     WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
@@ -99,6 +100,7 @@ pub struct MediaGuestPlayer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     shared: Arc<Mutex<SharedPlayerState>>,
+    frame_pending: Arc<AtomicBool>,
     event_rx: Receiver<PlayerWindowEvent>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -123,6 +125,7 @@ impl MediaGuestPlayer {
             pointer_lock_requested: false,
             hwnd_raw: 0,
         }));
+        let frame_pending = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = unbounded();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -130,6 +133,7 @@ impl MediaGuestPlayer {
         let dev_bg = device.clone();
         let ctx_bg = context.clone();
         let shared_bg = Arc::clone(&shared);
+        let pending_bg = Arc::clone(&frame_pending);
         let stop_bg = Arc::clone(&stop);
 
         let thread = std::thread::spawn(move || {
@@ -140,6 +144,7 @@ impl MediaGuestPlayer {
                 dev_bg,
                 ctx_bg,
                 shared_bg,
+                pending_bg,
                 event_tx,
                 ready_tx,
                 stop_bg,
@@ -151,6 +156,7 @@ impl MediaGuestPlayer {
                 device,
                 context,
                 shared,
+                frame_pending,
                 event_rx,
                 stop,
                 thread: Some(thread),
@@ -178,7 +184,7 @@ impl MediaGuestPlayer {
             st.latest_frame = Some(frame);
             st.hwnd_raw
         };
-        if hwnd_raw != 0 {
+        if hwnd_raw != 0 && !self.frame_pending.swap(true, Ordering::AcqRel) {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(HWND(hwnd_raw as _)),
@@ -234,17 +240,26 @@ impl Drop for MediaGuestPlayer {
     }
 }
 
+struct CachedHudTarget {
+    surface_ptr: usize,
+    rt: ID2D1RenderTarget,
+    bg_brush: ID2D1SolidColorBrush,
+    text_brush: ID2D1SolidColorBrush,
+}
+
 struct WindowCtx {
     hwnd: HWND,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
-    allow_tearing: bool,
     processor: Option<GpuVideoProcessor>,
     staging_upload: Option<(ID3D11Texture2D, ID3D11Texture2D, u32, u32)>,
     d2d_factory: Option<ID2D1Factory>,
     dwrite_format: Option<IDWriteTextFormat>,
+    hud_targets: Vec<CachedHudTarget>,
+    last_title_update: Instant,
     shared: Arc<Mutex<SharedPlayerState>>,
+    frame_pending: Arc<AtomicBool>,
     event_tx: Sender<PlayerWindowEvent>,
     client_w: u32,
     client_h: u32,
@@ -358,23 +373,21 @@ impl WindowCtx {
         self.client_w = w;
         self.client_h = h;
         self.processor = None;
+        // Release all cached D2D render targets holding references to swapchain backbuffers
+        self.hud_targets.clear();
         unsafe {
-            let flags = if self.allow_tearing {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
-            } else {
-                0
-            };
             let _ = self.swapchain.ResizeBuffers(
-                2,
+                3,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(flags as i32),
+                DXGI_SWAP_CHAIN_FLAG(0),
             );
         }
     }
 
     fn render_latest(&mut self) {
+        self.frame_pending.store(false, Ordering::Release);
         let (frame_opt, hud_visible, stats, req_lock) = {
             let mut st = self.shared.lock();
             (
@@ -463,7 +476,8 @@ impl WindowCtx {
 
             if hud_visible {
                 self.draw_hud(&backbuffer, &stats);
-            } else {
+            } else if self.last_title_update.elapsed() >= Duration::from_millis(500) {
+                self.last_title_update = Instant::now();
                 let title = HSTRING::from(format!(
                     "{} — {} | {:.1}ms | {:.1}%丢包",
                     self.base_title, stats.seat_label, stats.rtt_ms, stats.loss_pct
@@ -471,16 +485,13 @@ impl WindowCtx {
                 let _ = SetWindowTextW(self.hwnd, &title);
             }
 
-            let flags = if self.allow_tearing && !self.fullscreen {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let _ = self.swapchain.Present(0, flags);
+            // FLIP_DISCARD with Flags=0 and SyncInterval=0 presents tear-free (mailbox/discard
+            // synchronized to VBlank by DWM/DXGI) without blocking input processing on VSync.
+            let _ = self.swapchain.Present(0, DXGI_PRESENT(0));
         }
     }
 
-    fn draw_hud(&self, backbuffer: &ID3D11Texture2D, stats: &HudStats) {
+    fn draw_hud(&mut self, backbuffer: &ID3D11Texture2D, stats: &HudStats) {
         let (Some(d2d), Some(fmt)) = (&self.d2d_factory, &self.dwrite_format) else {
             return;
         };
@@ -488,41 +499,60 @@ impl WindowCtx {
             let Ok(dxgi_surf) = backbuffer.cast::<IDXGISurface>() else {
                 return;
             };
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let Ok(rt): Result<ID2D1RenderTarget, _> =
-                d2d.CreateDxgiSurfaceRenderTarget(&dxgi_surf, &props)
-            else {
-                return;
+            let surface_ptr = dxgi_surf.as_raw() as usize;
+            let idx = if let Some(pos) = self
+                .hud_targets
+                .iter()
+                .position(|t| t.surface_ptr == surface_ptr)
+            {
+                pos
+            } else {
+                if self.hud_targets.len() >= 4 {
+                    self.hud_targets.clear();
+                }
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let Ok(rt): Result<ID2D1RenderTarget, _> =
+                    d2d.CreateDxgiSurfaceRenderTarget(&dxgi_surf, &props)
+                else {
+                    return;
+                };
+                let bg_color = D2D1_COLOR_F {
+                    r: 0.05,
+                    g: 0.07,
+                    b: 0.11,
+                    a: 0.76,
+                };
+                let text_color = D2D1_COLOR_F {
+                    r: 0.90,
+                    g: 0.95,
+                    b: 1.0,
+                    a: 0.96,
+                };
+                let (Ok(bg_brush), Ok(text_brush)) = (
+                    rt.CreateSolidColorBrush(&bg_color, None),
+                    rt.CreateSolidColorBrush(&text_color, None),
+                ) else {
+                    return;
+                };
+                self.hud_targets.push(CachedHudTarget {
+                    surface_ptr,
+                    rt,
+                    bg_brush,
+                    text_brush,
+                });
+                self.hud_targets.len() - 1
             };
 
-            let bg_color = D2D1_COLOR_F {
-                r: 0.05,
-                g: 0.07,
-                b: 0.11,
-                a: 0.76,
-            };
-            let text_color = D2D1_COLOR_F {
-                r: 0.90,
-                g: 0.95,
-                b: 1.0,
-                a: 0.96,
-            };
-            let (Ok(bg_brush), Ok(text_brush)) = (
-                rt.CreateSolidColorBrush(&bg_color, None),
-                rt.CreateSolidColorBrush(&text_color, None),
-            ) else {
-                return;
-            };
-
+            let target = &self.hud_targets[idx];
             let lock_hint = if stats.pointer_locked {
                 "鼠标锁定中(Ctrl+Alt释放)"
             } else {
@@ -541,29 +571,31 @@ impl WindowCtx {
             );
             let wide: Vec<u16> = text.encode_utf16().collect();
 
-            rt.BeginDraw();
+            target.rt.BeginDraw();
             let rect = D2D_RECT_F {
                 left: 12.0,
                 top: 12.0,
                 right: 680.0,
                 bottom: 40.0,
             };
-            rt.FillRectangle(&rect, &bg_brush);
+            target.rt.FillRectangle(&rect, &target.bg_brush);
             let text_rect = D2D_RECT_F {
                 left: 20.0,
                 top: 15.0,
                 right: 672.0,
                 bottom: 38.0,
             };
-            rt.DrawText(
+            target.rt.DrawText(
                 &wide,
                 fmt,
                 &text_rect,
-                &text_brush,
+                &target.text_brush,
                 Default::default(),
                 Default::default(),
             );
-            let _ = rt.EndDraw(None, None);
+            if target.rt.EndDraw(None, None).is_err() {
+                self.hud_targets.clear();
+            }
         }
     }
 }
@@ -576,6 +608,7 @@ fn run_player_window_thread(
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     shared: Arc<Mutex<SharedPlayerState>>,
+    frame_pending: Arc<AtomicBool>,
     event_tx: Sender<PlayerWindowEvent>,
     ready_tx: crossbeam_channel::Sender<Result<(), String>>,
     stop: Arc<AtomicBool>,
@@ -640,7 +673,6 @@ fn run_player_window_thread(
         };
         let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-        let allow_tearing = true;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -651,25 +683,18 @@ fn run_player_window_thread(
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-            Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
+            Flags: 0,
         };
 
         let swapchain = match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
             Ok(sc) => sc,
-            Err(_) => {
-                let mut desc_fb = desc;
-                desc_fb.Flags = 0;
-                match factory.CreateSwapChainForHwnd(&device, hwnd, &desc_fb, None, None) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("CreateSwapChainForHwnd failed: {e}")));
-                        return;
-                    }
-                }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("CreateSwapChainForHwnd failed: {e}")));
+                return;
             }
         };
 
@@ -705,12 +730,14 @@ fn run_player_window_thread(
             device,
             context,
             swapchain,
-            allow_tearing,
             processor: None,
             staging_upload: None,
             d2d_factory,
             dwrite_format,
+            hud_targets: Vec::new(),
+            last_title_update: Instant::now() - Duration::from_secs(1),
             shared: Arc::clone(&shared),
+            frame_pending,
             event_tx: event_tx.clone(),
             client_w: width,
             client_h: height,
@@ -726,20 +753,17 @@ fn run_player_window_thread(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = ready_tx.send(Ok(()));
 
+        // Event-driven GetMessageW loop: wakes in microseconds on WM_USER_NEW_FRAME / input
+        // without polling sleeps (which quantize to 15.6 ms on default Windows timer resolution).
         let mut msg = MSG::default();
         while !stop.load(Ordering::Relaxed) {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                    stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if stop.load(Ordering::Relaxed) {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                stop.store(true, Ordering::Relaxed);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
         // Cleanup

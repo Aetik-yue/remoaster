@@ -154,7 +154,7 @@ impl HostVideoPipeline {
         encode_cached_if_unchanged: bool,
     ) -> Result<Option<EncodedVideoFrame>, MediaError> {
         let fresh = match &mut self.capture {
-            CaptureBackend::Dxgi(dx) => dx.acquire_frame(8)?,
+            CaptureBackend::Dxgi(dx) => dx.acquire_frame(4)?,
             CaptureBackend::Wgc(wgc, hwnd) => {
                 if !is_window_alive(*hwnd) {
                     return Err(MediaError::CaptureNotFound(

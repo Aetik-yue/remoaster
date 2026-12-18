@@ -9,8 +9,8 @@ use remoaster_input::{
     VirtualPadManager, current_virtual_desktop_bounds, probe_vigem_driver,
 };
 use remoaster_media::{
-    AudioCaptureEvent, AudioCaptureTarget, AudioCapturer, EncoderInfo, HostVideoPipeline,
-    VideoCaptureMode,
+    AudioCaptureEvent, AudioCaptureTarget, AudioCapturer, EncoderInfo, HighResTimerGuard,
+    HostVideoPipeline, VideoCaptureMode,
 };
 use remoaster_net::{
     AimdController, HostNetEvent, HostNetHandle, SessionId, collect_local_candidates,
@@ -872,16 +872,16 @@ fn run_host_video_loop(
         return;
     };
 
+    let _timer_guard = HighResTimerGuard::activate_1ms();
     let mut last_bitrate = init_kbps;
     let mut frame_id: u32 = 1;
     let frame_period = Duration::from_nanos(1_000_000_000 / (fps.max(1) as u64));
+    let mut next_frame_deadline = Instant::now() + frame_period;
     let mut last_encode_time = Instant::now();
     let mut fps_counter = 0u32;
     let mut fps_window_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let loop_start = Instant::now();
-
         let cur_kbps = bitrate_arc.load(Ordering::Relaxed);
         if cur_kbps != last_bitrate {
             pipeline.set_bitrate_kbps(cur_kbps);
@@ -947,9 +947,20 @@ fn run_host_video_loop(
             fps_window_start = Instant::now();
         }
 
-        let elapsed = loop_start.elapsed();
-        if elapsed < frame_period {
-            std::thread::sleep(frame_period - elapsed);
+        let now = Instant::now();
+        if now < next_frame_deadline {
+            let rem = next_frame_deadline - now;
+            if rem > Duration::from_millis(2) {
+                std::thread::sleep(rem - Duration::from_millis(1));
+            }
+            while !stop.load(Ordering::Relaxed) && Instant::now() < next_frame_deadline {
+                std::thread::yield_now();
+            }
+        }
+        next_frame_deadline += frame_period;
+        let after = Instant::now();
+        if after > next_frame_deadline + frame_period * 2 {
+            next_frame_deadline = after + frame_period;
         }
     }
 }

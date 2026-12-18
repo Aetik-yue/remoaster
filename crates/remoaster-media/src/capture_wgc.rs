@@ -222,7 +222,7 @@ impl WgcWindowCapturer {
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_dev,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 size,
             )?;
 
@@ -283,7 +283,7 @@ impl WgcWindowCapturer {
             let _ = self.frame_pool.Recreate(
                 &self.winrt_dev,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 windows::Graphics::SizeInt32 {
                     Width: w as i32,
                     Height: h as i32,

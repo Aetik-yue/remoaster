@@ -1,6 +1,6 @@
 [package]
 name = "remoaster-app"
-version = "0.1.1"
+version = "0.1.2"
 description = "Remoaster — 超低延迟零服务端 P2P 本地同乐软件"
 edition = "2024"
 license = "MIT"

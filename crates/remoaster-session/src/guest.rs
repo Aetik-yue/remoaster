@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use remoaster_input::{
     KeyboardGamepadMap, KeyboardGamepadMapper, poll_xinput_gamepad, set_xinput_rumble,
 };
 use remoaster_media::{
-    AudioPlayer, HudStats, MediaGuestPlayer, MfH264Decoder, PlayerWindowEvent,
+    AudioPlayer, HighResTimerGuard, HudStats, MediaGuestPlayer, MfH264Decoder, PlayerWindowEvent,
 };
 use remoaster_net::{
     GuestNetEvent, GuestNetHandle, PeerKeypair, PreparedStunJoin, connect_guest_direct,
@@ -207,7 +208,7 @@ fn spawn_guest_session(
             };
             let mut decoder = MfH264Decoder::probe_and_create(dev, ctx, 1280, 720)?;
             let audio_player = AudioPlayer::start().ok();
-            let (ftx, frx) = bounded::<AssembledFrame>(2);
+            let (ftx, frx) = bounded::<AssembledFrame>(16);
             let stop_dec = Arc::new(AtomicBool::new(false));
 
             let player_dec = Arc::clone(&player);
@@ -217,36 +218,56 @@ fn spawn_guest_session(
             let th = std::thread::spawn(move || {
                 let mut frames_in_sec = 0u32;
                 let mut fps_start = Instant::now();
+                let mut pending: VecDeque<AssembledFrame> = VecDeque::with_capacity(16);
                 while !stop_dec_bg.load(Ordering::Relaxed) {
-                    match frx.recv_timeout(Duration::from_millis(20)) {
-                        Ok(mut frame) => {
-                            // Drain any newer queued frame immediately to stay zero-bloat
-                            while let Ok(newer) = frx.try_recv() {
-                                frame = newer;
-                            }
-                            let t0 = Instant::now();
-                            if let Ok(Some(decoded)) = decoder.decode_frame(&frame.data) {
-                                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                                frames_in_sec += 1;
-                                let mut hud = {
-                                    let mut st = status_dec.lock();
-                                    st.decode_ms = st.decode_ms * 0.7 + dec_ms * 0.3;
-                                    if fps_start.elapsed() >= Duration::from_secs(1) {
-                                        st.fps = frames_in_sec as f32
-                                            / fps_start.elapsed().as_secs_f32().max(0.1);
-                                        frames_in_sec = 0;
-                                        fps_start = Instant::now();
-                                    }
-                                    build_hud_stats(&st)
-                                };
-                                let p = player_dec.lock();
-                                hud.pointer_locked = status_dec.lock().pointer_locked;
-                                p.update_hud(hud);
-                                p.present_frame(decoded);
-                            }
+                    if pending.is_empty() {
+                        match frx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(frame) => pending.push_back(frame),
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                         }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    // Drain queued frames: only jump forward if a newer IDR keyframe exists,
+                    // never drop intermediate P-frames (which corrupts H.264 reference pictures).
+                    while let Ok(newer) = frx.try_recv() {
+                        pending.push_back(newer);
+                    }
+                    if let Some(last_idr_pos) = pending.iter().rposition(|f| f.is_keyframe) {
+                        pending.drain(0..last_idr_pos);
+                    }
+
+                    let mut latest_decoded = None;
+                    while let Some(frame) = pending.pop_front() {
+                        let t0 = Instant::now();
+                        if let Ok(Some(decoded)) = decoder.decode_frame(&frame.data) {
+                            let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            frames_in_sec += 1;
+                            {
+                                let mut st = status_dec.lock();
+                                st.decode_ms = st.decode_ms * 0.7 + dec_ms * 0.3;
+                                if fps_start.elapsed() >= Duration::from_secs(1) {
+                                    st.fps = frames_in_sec as f32
+                                        / fps_start.elapsed().as_secs_f32().max(0.1);
+                                    frames_in_sec = 0;
+                                    fps_start = Instant::now();
+                                }
+                            }
+                            latest_decoded = Some(decoded);
+                        }
+                        while let Ok(newer) = frx.try_recv() {
+                            pending.push_back(newer);
+                        }
+                        if let Some(last_idr_pos) = pending.iter().rposition(|f| f.is_keyframe) {
+                            pending.drain(0..last_idr_pos);
+                        }
+                    }
+
+                    if let Some(decoded) = latest_decoded {
+                        let hud = build_hud_stats(&status_dec.lock());
+                        let p = player_dec.lock();
+                        p.update_hud(hud);
+                        p.present_frame(decoded);
                     }
                 }
             });
@@ -275,8 +296,11 @@ fn spawn_guest_session(
     };
 
     tokio::spawn(async move {
-        let mut reassembler = FrameReassembler::new(4);
+        let _timer_guard = HighResTimerGuard::activate_1ms();
+        let mut reassembler = FrameReassembler::new(6);
         let mut last_pli = Instant::now() - Duration::from_secs(1);
+        let mut awaiting_keyframe = true;
+        let mut last_submitted_frame_id: Option<u32> = None;
         let mut xinput_idx = config.selected_xinput_index;
         let mut kbm_gamepad_on = config.keyboard_gamepad_enabled;
         let mut mapper = KeyboardGamepadMapper::new(config.keymap.clone());
@@ -387,11 +411,27 @@ fn spawn_guest_session(
                             match msg {
                                 AppMessage::VideoSlice(slice) => {
                                     let out = reassembler.push_slice(slice);
-                                    handle_reassembled(out, &frames_bg, &frame_tx_opt, &mut last_pli, &net);
+                                    handle_reassembled(
+                                        out,
+                                        &frames_bg,
+                                        &frame_tx_opt,
+                                        &mut last_pli,
+                                        &mut awaiting_keyframe,
+                                        &mut last_submitted_frame_id,
+                                        &net,
+                                    );
                                 }
                                 AppMessage::VideoFec(fec) => {
                                     let out = reassembler.push_fec(fec);
-                                    handle_reassembled(out, &frames_bg, &frame_tx_opt, &mut last_pli, &net);
+                                    handle_reassembled(
+                                        out,
+                                        &frames_bg,
+                                        &frame_tx_opt,
+                                        &mut last_pli,
+                                        &mut awaiting_keyframe,
+                                        &mut last_submitted_frame_id,
+                                        &net,
+                                    );
                                 }
                                 AppMessage::AudioFrame(af) => {
                                     audio_bg.fetch_add(1, Ordering::Relaxed);
@@ -607,21 +647,49 @@ fn spawn_guest_session(
     Ok(handle)
 }
 
+fn request_keyframe_throttled(last_pli: &mut Instant, net: &GuestNetHandle) {
+    if last_pli.elapsed() >= Duration::from_millis(250) {
+        *last_pli = Instant::now();
+        net.send(AppMessage::Control(ControlMessage::RequestKeyframe));
+    }
+}
+
 fn handle_reassembled(
     out: remoaster_proto::ReassembleOutput,
     frames_bg: &Arc<AtomicU32>,
     frame_tx_opt: &Option<Sender<AssembledFrame>>,
     last_pli: &mut Instant,
+    awaiting_keyframe: &mut bool,
+    last_submitted_frame_id: &mut Option<u32>,
     net: &GuestNetHandle,
 ) {
-    if out.dropped_incomplete && last_pli.elapsed() >= Duration::from_millis(300) {
-        *last_pli = Instant::now();
-        net.send(AppMessage::Control(ControlMessage::RequestKeyframe));
+    if out.dropped_incomplete {
+        *awaiting_keyframe = true;
+        request_keyframe_throttled(last_pli, net);
     }
     if let Some(frame) = out.completed {
         frames_bg.fetch_add(1, Ordering::Relaxed);
-        if let Some(tx) = frame_tx_opt {
-            let _ = tx.try_send(frame);
+        if frame.is_keyframe {
+            *awaiting_keyframe = false;
+            *last_submitted_frame_id = Some(frame.frame_id);
+        } else {
+            let contiguous = last_submitted_frame_id
+                .is_some_and(|prev| frame.frame_id == prev.wrapping_add(1).max(1));
+            if *awaiting_keyframe || !contiguous {
+                *awaiting_keyframe = true;
+                request_keyframe_throttled(last_pli, net);
+                return;
+            }
+            *last_submitted_frame_id = Some(frame.frame_id);
+        }
+
+        if let Some(tx) = frame_tx_opt
+            && tx.try_send(frame).is_err()
+        {
+            // Decode queue saturated: wait for next clean IDR rather than feeding broken P-frames
+            *awaiting_keyframe = true;
+            *last_submitted_frame_id = None;
+            request_keyframe_throttled(last_pli, net);
         }
     }
 }
