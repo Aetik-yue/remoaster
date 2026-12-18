@@ -26,7 +26,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, Interface, PWSTR};
 
@@ -47,6 +47,13 @@ pub struct WindowInfo {
 pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
+}
+
+pub fn is_window_alive(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { IsWindow(Some(HWND(hwnd_raw as _))).as_bool() }
 }
 
 pub fn query_window_bounds(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {

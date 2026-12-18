@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::capture_dxgi::DxgiDisplayCapturer;
-use crate::capture_wgc::{WgcWindowCapturer, query_window_bounds};
+use crate::capture_wgc::{WgcWindowCapturer, is_window_alive, query_window_bounds};
 use crate::d3d::{
     GpuVideoProcessor, compute_letterbox_rects, create_d3d11_device_for_adapter,
     create_nv12_render_target, create_texture2d, enumerate_monitors,
@@ -92,6 +92,11 @@ impl HostVideoPipeline {
                 )?)
             }
             VideoCaptureMode::Window { hwnd } => {
+                if !is_window_alive(hwnd) {
+                    return Err(MediaError::CaptureNotFound(
+                        "目标游戏窗口不存在或已关闭，请重新选择游戏窗口".into(),
+                    ));
+                }
                 if let Some(b) = query_window_bounds(hwnd) {
                     capture_bounds = b;
                 }
@@ -151,6 +156,11 @@ impl HostVideoPipeline {
         let fresh = match &mut self.capture {
             CaptureBackend::Dxgi(dx) => dx.acquire_frame(8)?,
             CaptureBackend::Wgc(wgc, hwnd) => {
+                if !is_window_alive(*hwnd) {
+                    return Err(MediaError::CaptureNotFound(
+                        "目标游戏窗口已关闭，采集已停止，请重新选择采集目标".into(),
+                    ));
+                }
                 if let Some(b) = query_window_bounds(*hwnd) {
                     self.capture_bounds = b;
                 }

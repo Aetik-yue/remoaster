@@ -52,6 +52,7 @@ enum HostCmd {
     SetHostOccupiesP1(bool),
     ToggleAudioMute(bool),
     SwitchAudioSource(AudioSourceConfig),
+    VideoFailed(String),
     Stop(oneshot::Sender<()>),
 }
 
@@ -127,24 +128,35 @@ impl HostSessionHandle {
     }
 }
 
+pub fn validate_host_config(config: &HostConfig) -> Result<(), SessionError> {
+    if let CaptureSourceConfig::Window { hwnd, .. } = config.capture {
+        if hwnd == 0 {
+            return Err(SessionError::InvalidState(
+                "未选定有效的游戏窗口，请先选择游戏窗口后再开启房间（禁止自动回退到整屏共享）"
+                    .into(),
+            ));
+        }
+        if !remoaster_media::is_window_alive(hwnd) {
+            return Err(SessionError::InvalidState(
+                "选定的游戏窗口已失效或关闭，请刷新并重新选择游戏窗口".into(),
+            ));
+        }
+    }
+    if let AudioSourceConfig::ProcessTree { pid } = config.audio
+        && pid == 0
+    {
+        return Err(SessionError::InvalidState(
+            "未选定有效的游戏音频进程，请重新选择目标进程或改为静音".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn start_host_session(
     config: HostConfig,
     ui_tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> Result<HostSessionHandle, SessionError> {
-    let (net, mut net_rx) = start_host_network(
-        config.room_name.clone(),
-        config.port,
-        config.pin.clone(),
-    )?;
-
-    let vigem_status = probe_vigem_driver();
-    let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<RumbleEvent>();
-    let mut pads = VirtualPadManager::connect(Some(rumble_tx)).ok();
-    let mut seat_mgr = SeatManager::new(config.host_occupies_p1);
-    let mut kbm_injector = HostKbmInjector::new();
-
-    let (panic_tx, panic_rx) = std::sync::mpsc::channel::<()>();
-    let mut panic_hotkey = GlobalPanicHotkey::start(panic_tx);
+    validate_host_config(&config)?;
 
     let (width, height, fps, preset_kbps) = config.quality.resolution_fps();
     let init_kbps = if config.bitrate_kbps > 0 {
@@ -160,6 +172,87 @@ pub fn start_host_session(
     let encoder_info_arc = Arc::new(Mutex::new(None::<EncoderInfo>));
     let measured_fps_arc = Arc::new(Mutex::new(0.0f32));
 
+    // Initialize video capture & encoder BEFORE starting the network room or reporting running=true.
+    let (init_tx, init_rx) =
+        std::sync::mpsc::sync_channel::<Result<EncoderInfo, remoaster_media::MediaError>>(1);
+    let (video_start_tx, video_start_rx) =
+        std::sync::mpsc::sync_channel::<(HostNetHandle, mpsc::UnboundedSender<HostCmd>)>(1);
+
+    let video_thread = {
+        let cap_cfg = config.capture.clone();
+        let stop_v = Arc::clone(&stop_media);
+        let force_idr_v = Arc::clone(&force_idr);
+        let bitrate_v = Arc::clone(&bitrate_arc);
+        let rect_v = Arc::clone(&content_rect_arc);
+        let bounds_v = Arc::clone(&capture_bounds_arc);
+        let enc_info_v = Arc::clone(&encoder_info_arc);
+        let fps_v = Arc::clone(&measured_fps_arc);
+        let ui_v = ui_tx.clone();
+        let enable_fec = config.enable_fec;
+
+        std::thread::spawn(move || {
+            run_host_video_loop(
+                cap_cfg,
+                width,
+                height,
+                fps,
+                enable_fec,
+                stop_v,
+                force_idr_v,
+                bitrate_v,
+                rect_v,
+                bounds_v,
+                enc_info_v,
+                fps_v,
+                ui_v,
+                init_tx,
+                video_start_rx,
+            );
+        })
+    };
+
+    let enc_info = match init_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => {
+            stop_media.store(true, Ordering::Relaxed);
+            drop(video_start_tx);
+            let _ = video_thread.join();
+            return Err(SessionError::Media(e));
+        }
+        Err(_) => {
+            stop_media.store(true, Ordering::Relaxed);
+            drop(video_start_tx);
+            let _ = video_thread.join();
+            let msg = "视频采集/编码初始化超时或异常退出".to_string();
+            let _ = ui_tx.send(SessionEvent::Error(msg.clone()));
+            return Err(SessionError::InvalidState(msg));
+        }
+    };
+    *encoder_info_arc.lock() = Some(enc_info.clone());
+
+    let (net, mut net_rx) = match start_host_network(
+        config.room_name.clone(),
+        config.port,
+        config.pin.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            stop_media.store(true, Ordering::Relaxed);
+            drop(video_start_tx);
+            let _ = video_thread.join();
+            return Err(SessionError::Net(e));
+        }
+    };
+
+    let vigem_status = probe_vigem_driver();
+    let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<RumbleEvent>();
+    let mut pads = VirtualPadManager::connect(Some(rumble_tx)).ok();
+    let mut seat_mgr = SeatManager::new(config.host_occupies_p1);
+    let mut kbm_injector = HostKbmInjector::new();
+
+    let (panic_tx, panic_rx) = std::sync::mpsc::channel::<()>();
+    let mut panic_hotkey = GlobalPanicHotkey::start(panic_tx);
+
     let local_addrs = collect_local_candidates(net.local_v4_port(), net.local_v6_port());
     let init_snapshot = HostStatusSnapshot {
         running: true,
@@ -168,7 +261,7 @@ pub fn start_host_session(
         listen_v6_port: net.local_v6_port(),
         local_addrs,
         requires_pin: config.pin.as_ref().is_some_and(|p| !p.trim().is_empty()),
-        encoder: None,
+        encoder: Some(enc_info),
         vigem: vigem_status.clone(),
         audio_muted: matches!(config.audio, AudioSourceConfig::Disabled),
         audio_mute_reason: if matches!(config.audio, AudioSourceConfig::Disabled) {
@@ -200,42 +293,6 @@ pub fn start_host_session(
         let _ = run_lan_broadcaster(beacon_rx, default_discovery_port(), beacon_stop_rx).await;
     });
 
-    // Spawn Video Capture & Encode thread
-    let video_thread = {
-        let net_v = net.clone();
-        let cap_cfg = config.capture.clone();
-        let stop_v = Arc::clone(&stop_media);
-        let force_idr_v = Arc::clone(&force_idr);
-        let bitrate_v = Arc::clone(&bitrate_arc);
-        let rect_v = Arc::clone(&content_rect_arc);
-        let bounds_v = Arc::clone(&capture_bounds_arc);
-        let enc_info_v = Arc::clone(&encoder_info_arc);
-        let fps_v = Arc::clone(&measured_fps_arc);
-        let status_v = Arc::clone(&latest_status);
-        let ui_v = ui_tx.clone();
-        let enable_fec = config.enable_fec;
-
-        std::thread::spawn(move || {
-            run_host_video_loop(
-                net_v,
-                cap_cfg,
-                width,
-                height,
-                fps,
-                enable_fec,
-                stop_v,
-                force_idr_v,
-                bitrate_v,
-                rect_v,
-                bounds_v,
-                enc_info_v,
-                fps_v,
-                status_v,
-                ui_v,
-            );
-        })
-    };
-
     // Start Audio Capturer (unless disabled)
     let audio_muted_flag = Arc::new(AtomicBool::new(matches!(
         config.audio,
@@ -250,6 +307,8 @@ pub fn start_host_session(
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HostCmd>();
+    let _ = video_start_tx.send((net.clone(), cmd_tx.clone()));
+
     let latest_status_bg = Arc::clone(&latest_status);
     let handle = HostSessionHandle {
         cmd_tx,
@@ -267,10 +326,14 @@ pub fn start_host_session(
 
         let mut beacon_stop = Some(beacon_stop_tx);
         let mut video_handle = Some(video_thread);
+        let mut stop_reply: Option<oneshot::Sender<()>> = None;
 
         loop {
             tokio::select! {
-                Some(cmd) = cmd_rx.recv() => {
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        break;
+                    };
                     match cmd {
                         HostCmd::CreateInviteToken(reply) => {
                             let res = net.create_invite_token(&config.stun_servers).await.map(|(tok, rep)| {
@@ -345,8 +408,32 @@ pub fn start_host_session(
                             publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
                         }
                         HostCmd::SetHostOccupiesP1(occupies) => {
-                            seat_mgr.set_host_occupies_p1(occupies);
-                            publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
+                            match seat_mgr.set_host_occupies_p1(occupies, Instant::now()) {
+                                Ok(Some((moved_sid, old_seat, new_seat))) => {
+                                    if let Some(ref mut pm) = pads {
+                                        pm.zero_seat(old_seat);
+                                        pm.detach_seat(old_seat);
+                                        let _ = pm.attach_seat(new_seat);
+                                    }
+                                    let (ak, am) = seat_mgr.guest_permissions(moved_sid);
+                                    net.send_to_peer(
+                                        moved_sid,
+                                        AppMessage::Control(ControlMessage::PermissionUpdate {
+                                            seat: Some(new_seat),
+                                            allow_keyboard: ak,
+                                            allow_mouse: am,
+                                        }),
+                                    );
+                                    publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
+                                }
+                                Ok(None) => {
+                                    publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
+                                }
+                                Err(reason) => {
+                                    let _ = ui_tx.send(SessionEvent::Alert(reason));
+                                    publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
+                                }
+                            }
                         }
                         HostCmd::ToggleAudioMute(muted) => {
                             audio_muted_flag.store(muted, Ordering::Relaxed);
@@ -360,6 +447,12 @@ pub fn start_host_session(
                             publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
                         }
                         HostCmd::SwitchAudioSource(new_audio) => {
+                            if matches!(new_audio, AudioSourceConfig::ProcessTree { pid: 0 }) {
+                                let _ = ui_tx.send(SessionEvent::Alert(
+                                    "未选择有效的游戏音频进程，已保持当前音频设置".into(),
+                                ));
+                                continue;
+                            }
                             if let Some(mut old_cap) = audio_capturer.take() {
                                 old_cap.stop();
                             }
@@ -386,21 +479,57 @@ pub fn start_host_session(
                             net.broadcast_media(&[AppMessage::Control(ControlMessage::AudioStatus { muted, reason })]);
                             publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
                         }
+                        HostCmd::VideoFailed(reason) => {
+                            let _ = ui_tx.send(SessionEvent::Error(reason));
+                            break;
+                        }
                         HostCmd::Stop(reply) => {
-                            let _ = reply.send(());
+                            stop_reply = Some(reply);
                             break;
                         }
                     }
                 }
 
-                Some(ev) = net_rx.recv() => {
+                ev_opt = net_rx.recv() => {
+                    let Some(ev) = ev_opt else {
+                        break;
+                    };
                     match ev {
                         HostNetEvent::PeerConnected { session_id, pubkey, nickname, remote_addr: _, path_kind } => {
-                            let seat = seat_mgr.assign_guest(session_id, pubkey, nickname, Instant::now());
-                            if let Some(s) = seat
-                                && let Some(ref mut pm) = pads {
-                                    let _ = pm.attach_seat(s);
+                            // If the same guest identity reconnects before its previous session timed out,
+                            // cleanly retire the stale session so its seat is reclaimed immediately.
+                            if let Some(old_sid) = seat_mgr.session_for_pubkey(&pubkey)
+                                && old_sid != session_id
+                            {
+                                kbm_injector.zero_session(old_sid);
+                                if let Some(old_seat) = seat_mgr.disconnect_guest(old_sid, true, Instant::now())
+                                    && let Some(ref mut pm) = pads
+                                {
+                                    pm.zero_seat(old_seat);
+                                    pm.detach_seat(old_seat);
                                 }
+                                peer_stats.remove(&old_sid);
+                                net.disconnect_peer(old_sid, "reconnected with newer session");
+                            }
+
+                            let Some(seat) = seat_mgr.assign_guest(session_id, pubkey, nickname.clone(), Instant::now()) else {
+                                let reason = "房间席位已满（可能有掉线好友的席位仍在 60 秒保留期内）".to_string();
+                                net.send_to_peer(
+                                    session_id,
+                                    AppMessage::Control(ControlMessage::Kick {
+                                        reason: reason.clone(),
+                                    }),
+                                );
+                                net.disconnect_peer(session_id, reason.clone());
+                                let _ = ui_tx.send(SessionEvent::Alert(format!(
+                                    "玩家 {nickname} 加入失败：{reason}"
+                                )));
+                                continue;
+                            };
+
+                            if let Some(ref mut pm) = pads {
+                                let _ = pm.attach_seat(seat);
+                            }
                             peer_stats.insert(session_id, PeerTelemetryState {
                                 rtt_ms: 0.0,
                                 jitter_ms: 0.0,
@@ -414,8 +543,12 @@ pub fn start_host_session(
                                 .as_ref()
                                 .map_or_else(|| "Initializing".into(), |e| e.name.clone());
                             let rect = *content_rect_arc.lock();
+                            let (audio_muted, audio_mute_reason) = {
+                                let st = latest_status_bg.lock();
+                                (st.audio_muted, st.audio_mute_reason)
+                            };
                             net.send_to_peer(session_id, AppMessage::Control(ControlMessage::AssignSeat {
-                                seat,
+                                seat: Some(seat),
                                 allow_keyboard: false,
                                 allow_mouse: false,
                                 encoder_backend: enc_name,
@@ -423,6 +556,10 @@ pub fn start_host_session(
                                 height: height as u16,
                                 fps: fps as u8,
                                 content_rect: rect,
+                            }));
+                            net.send_to_peer(session_id, AppMessage::Control(ControlMessage::AudioStatus {
+                                muted: audio_muted,
+                                reason: audio_mute_reason,
                             }));
                             force_idr.store(true, Ordering::Relaxed);
                             publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
@@ -562,7 +699,7 @@ pub fn start_host_session(
             }
         }
 
-        // Clean shutdown with guaranteed Zero-Out
+        // Clean shutdown with guaranteed Zero-Out and prompt UDP port release
         stop_media.store(true, Ordering::Relaxed);
         kbm_injector.zero_all();
         if let Some(ref mut pm) = pads {
@@ -582,6 +719,24 @@ pub fn start_host_session(
             let _ = h.join();
         }
         net.shutdown();
+        drop(net);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while net_rx.recv().await.is_some() {}
+        })
+        .await;
+
+        let stopped_snap = {
+            let mut st = latest_status_bg.lock();
+            st.running = false;
+            st.fps = 0.0;
+            st.seats = build_seat_snapshots(&SeatManager::new(config.host_occupies_p1), &HashMap::new());
+            st.clone()
+        };
+        let _ = ui_tx.send(SessionEvent::HostUpdated(stopped_snap));
+
+        if let Some(reply) = stop_reply {
+            let _ = reply.send(());
+        }
     });
 
     Ok(handle)
@@ -675,7 +830,6 @@ fn build_seat_snapshots(
 
 #[allow(clippy::too_many_arguments)]
 fn run_host_video_loop(
-    net: HostNetHandle,
     cap_cfg: CaptureSourceConfig,
     dst_w: u32,
     dst_h: u32,
@@ -688,8 +842,9 @@ fn run_host_video_loop(
     capture_bounds_arc: Arc<Mutex<CaptureBounds>>,
     encoder_info_arc: Arc<Mutex<Option<EncoderInfo>>>,
     measured_fps_arc: Arc<Mutex<f32>>,
-    latest_status: Arc<Mutex<HostStatusSnapshot>>,
     ui_tx: mpsc::UnboundedSender<SessionEvent>,
+    init_tx: std::sync::mpsc::SyncSender<Result<EncoderInfo, remoaster_media::MediaError>>,
+    video_start_rx: std::sync::mpsc::Receiver<(HostNetHandle, mpsc::UnboundedSender<HostCmd>)>,
 ) {
     let mode = match cap_cfg {
         CaptureSourceConfig::Monitor { monitor_index } => {
@@ -704,13 +859,18 @@ fn run_host_video_loop(
         Ok(p) => p,
         Err(e) => {
             let _ = ui_tx.send(SessionEvent::Error(format!("视频采集/编码初始化失败: {e}")));
+            let _ = init_tx.send(Err(e));
             return;
         }
     };
 
     let enc_info = pipeline.encoder_info().clone();
     *encoder_info_arc.lock() = Some(enc_info.clone());
-    latest_status.lock().encoder = Some(enc_info);
+    let _ = init_tx.send(Ok(enc_info));
+
+    let Ok((net, host_cmd_tx)) = video_start_rx.recv() else {
+        return;
+    };
 
     let mut last_bitrate = init_kbps;
     let mut frame_id: u32 = 1;
@@ -769,6 +929,12 @@ fn run_host_video_loop(
                 fps_counter += 1;
             }
             Ok(None) => {}
+            Err(remoaster_media::MediaError::CaptureNotFound(msg)) => {
+                let _ = host_cmd_tx.send(HostCmd::VideoFailed(format!(
+                    "视频采集目标已失效，房间已自动停止：{msg}"
+                )));
+                break;
+            }
             Err(e) => {
                 let _ = ui_tx.send(SessionEvent::Alert(format!("视频编码帧异常: {e}")));
             }

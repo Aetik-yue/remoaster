@@ -109,3 +109,230 @@ async fn full_host_guest_session_video_seat_and_panic_revoke() {
     guest.disconnect().await;
     host.stop().await;
 }
+
+#[tokio::test]
+async fn host_p1_toggle_relocates_guest_without_dual_ownership() {
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            host_occupies_p1: false,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    let guest = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "P1Player".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(guest.snapshot().seat, Some(SeatId::Seat1));
+
+    host.set_host_occupies_p1(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let snap = host.snapshot();
+    assert!(snap.seats[0].occupied_by_host);
+    assert!(snap.seats[0].guest_session_id.is_none());
+    assert!(snap.seats[1].guest_session_id.is_some());
+    assert_eq!(guest.snapshot().seat, Some(SeatId::Seat2));
+
+    guest.disconnect().await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn guest_receives_initial_mute_status_on_join() {
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            host_occupies_p1: true,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    let guest = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "MuteCheck".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(host.snapshot().audio_muted);
+    assert!(guest.snapshot().audio_muted);
+
+    guest.disconnect().await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_window_capture_fails_before_opening_room() {
+    let zero_res = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::Window { hwnd: 0, pid: 0 },
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    );
+    assert!(zero_res.is_err());
+
+    let dead_hwnd_res = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::Window {
+                hwnd: 0x000F_DEAD,
+                pid: 999999,
+            },
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    );
+    assert!(dead_hwnd_res.is_err());
+
+    let zero_audio_pid = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::ProcessTree { pid: 0 },
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    );
+    assert!(zero_audio_pid.is_err());
+}
+
+#[tokio::test]
+async fn full_room_timeout_reconnect_reclaims_seat_and_rejects_unseated_peer() {
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            host_occupies_p1: true,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    let (a_net, a_rx) = remoaster_net::connect_guest_direct(
+        vec![host_addr],
+        "A".into(),
+        None,
+        Duration::from_secs(4),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(host.snapshot().seats[1].guest_session_id, Some(a_net.session_id()));
+
+    let b = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "B".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    let c = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "C".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((b.snapshot().seat, c.snapshot().seat), (Some(SeatId::Seat3), Some(SeatId::Seat4)));
+
+    // Simulate ungraceful disconnect of A (Seat2 enters 60s reservation)
+    drop((a_net, a_rx));
+    tokio::time::timeout(Duration::from_secs(9), async {
+        while host.snapshot().seats[1].guest_session_id.is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A brand-new player D must not remain connected without a seat while Seat2 is reserved
+    let d = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "D".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while d.snapshot().connected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!d.snapshot().connected);
+    assert_eq!(d.snapshot().seat, None);
+
+    // Original player A reconnects within 60s and reclaims Seat2
+    let new_a = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "A".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(new_a.snapshot().connected);
+    assert_eq!(new_a.snapshot().seat, Some(SeatId::Seat2));
+
+    new_a.disconnect().await;
+    b.disconnect().await;
+    c.disconnect().await;
+    host.stop().await;
+}

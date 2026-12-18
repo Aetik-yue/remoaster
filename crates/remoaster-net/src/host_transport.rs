@@ -10,11 +10,14 @@ use remoaster_proto::{
     PROTOCOL_VERSION, RejectReason, TokenRole, WirePacket,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::candidates::compute_punch_mac;
 use crate::crypto::{EncryptedChannel, PeerKeypair, build_handshake, derive_pin_psk};
 use crate::error::NetError;
-use crate::mux::{MuxUdpSocket, StunProbeReport, classify_socket_addr, now_micros, spawn_outbound_loop};
+use crate::mux::{
+    MuxUdpSocket, StunProbeReport, classify_socket_addr, now_micros, spawn_outbound_loop_managed,
+};
 
 pub type SessionId = u32;
 
@@ -63,6 +66,7 @@ struct ActiveHostPeer {
     handshake: Option<snow::HandshakeState>,
     channel: Option<Arc<Mutex<EncryptedChannel>>>,
     outbound_tx: Option<mpsc::UnboundedSender<AppMessage>>,
+    outbound_handle: Option<JoinHandle<()>>,
     created_at: Instant,
     last_rx: Instant,
     last_ping_sent: Instant,
@@ -179,6 +183,7 @@ impl HostNetHandle {
     }
 
     pub fn shutdown(&self) {
+        self.sock.shutdown();
         let _ = self.cmd_tx.send(HostNetCmd::Shutdown);
     }
 }
@@ -201,7 +206,7 @@ pub fn start_host_network(
     let requires_pin = clean_pin.is_some();
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
-    sock.spawn_reader(pkt_tx);
+    let reader_guard = sock.spawn_reader(pkt_tx);
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HostNetCmd>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<HostNetEvent>();
@@ -216,6 +221,7 @@ pub fn start_host_network(
 
     tokio::spawn(async move {
         let mut peers: HashMap<SessionId, ActiveHostPeer> = HashMap::new();
+        let mut draining_outbound: Vec<JoinHandle<()>> = Vec::new();
         let mut pending_tokens: HashMap<[u8; 32], (ConnectToken, Instant)> = HashMap::new();
         let mut next_session_id: SessionId = 1;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -223,7 +229,10 @@ pub fn start_host_network(
 
         loop {
             tokio::select! {
-                Some(cmd) = cmd_rx.recv() => {
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        break;
+                    };
                     match cmd {
                         HostNetCmd::SendToPeer { session_id, msg } => {
                             if let Some(peer) = peers.get(&session_id)
@@ -245,7 +254,10 @@ pub fn start_host_network(
                             pending_tokens.insert(pk, (token, Instant::now() + PUNCH_WINDOW));
                         }
                         HostNetCmd::DisconnectPeer { session_id, reason } => {
-                            if peers.remove(&session_id).is_some() {
+                            if let Some(peer) = peers.remove(&session_id) {
+                                if let Some(h) = peer.outbound_handle {
+                                    draining_outbound.push(h);
+                                }
                                 let _ = evt_tx.send(HostNetEvent::PeerDisconnected {
                                     session_id,
                                     reason,
@@ -256,7 +268,10 @@ pub fn start_host_network(
                     }
                 }
 
-                Some((src, pkt)) = pkt_rx.recv() => {
+                pkt_opt = pkt_rx.recv() => {
+                    let Some((src, pkt)) = pkt_opt else {
+                        break;
+                    };
                     match pkt {
                         WirePacket::PunchProbe { sender_pubkey, probe_seq, timestamp_us, auth_mac } => {
                             if pending_tokens.contains_key(&sender_pubkey) {
@@ -300,7 +315,14 @@ pub fn start_host_network(
                             }
 
                             let connected_count = peers.values().filter(|p| p.channel.is_some()).count();
-                            if connected_count >= MAX_GUESTS {
+                            let is_existing_reconnect = guest_pubkey_hint.is_some_and(|pk| {
+                                peers.values().any(|p| {
+                                    p.channel
+                                        .as_ref()
+                                        .is_some_and(|c| c.lock().remote_pubkey() == pk)
+                                })
+                            });
+                            if connected_count >= MAX_GUESTS && !is_existing_reconnect {
                                 send_reject(&sock, src, RejectReason::RoomFull, "room is full (max 3 guests)".into()).await;
                                 continue;
                             }
@@ -334,6 +356,7 @@ pub fn start_host_network(
                                 handshake: Some(hs),
                                 channel: None,
                                 outbound_tx: None,
+                                outbound_handle: None,
                                 created_at: now,
                                 last_rx: now,
                                 last_ping_sent: now,
@@ -414,18 +437,36 @@ pub fn start_host_network(
                                 match EncryptedChannel::from_handshake(hs) {
                                     Ok(chan) => {
                                         let pk = chan.remote_pubkey();
-                                        if let Some(exp) = peer.expected_pubkey
+                                        let expected_pubkey = peer.expected_pubkey;
+                                        let nickname = peer.nickname.clone();
+                                        let path_kind = peer.path_kind;
+                                        let remote_addr = Arc::clone(&peer.remote_addr);
+                                        if let Some(exp) = expected_pubkey
                                             && exp != pk {
                                                 send_reject(&sock, src, RejectReason::BadPubkey, "remote pubkey mismatch".into()).await;
                                                 peers.remove(&session_id);
                                                 continue;
                                             }
+                                        let other_connected_count = peers
+                                            .values()
+                                            .filter(|p| {
+                                                p.session_id != session_id
+                                                    && p.channel.as_ref().is_some_and(|c| {
+                                                        c.lock().remote_pubkey() != pk
+                                                    })
+                                            })
+                                            .count();
+                                        if other_connected_count >= MAX_GUESTS {
+                                            send_reject(&sock, src, RejectReason::RoomFull, "room is full (max 3 guests)".into()).await;
+                                            peers.remove(&session_id);
+                                            continue;
+                                        }
                                         pending_tokens.remove(&pk);
                                         let chan_arc = Arc::new(Mutex::new(chan));
-                                        let out_tx = spawn_outbound_loop(
+                                        let (out_tx, out_handle) = spawn_outbound_loop_managed(
                                             session_id,
                                             Arc::clone(&sock),
-                                            Arc::clone(&peer.remote_addr),
+                                            remote_addr,
                                             Arc::clone(&chan_arc),
                                         );
                                         let _ = out_tx.send(AppMessage::Pong {
@@ -433,15 +474,18 @@ pub fn start_host_network(
                                             echo_sent_us: 0,
                                             recv_us: now_micros(),
                                         });
-                                        peer.expected_step = 4;
-                                        peer.channel = Some(chan_arc);
-                                        peer.outbound_tx = Some(out_tx);
+                                        if let Some(peer) = peers.get_mut(&session_id) {
+                                            peer.expected_step = 4;
+                                            peer.channel = Some(chan_arc);
+                                            peer.outbound_tx = Some(out_tx);
+                                            peer.outbound_handle = Some(out_handle);
+                                        }
                                         let _ = evt_tx.send(HostNetEvent::PeerConnected {
                                             session_id,
                                             pubkey: pk,
-                                            nickname: peer.nickname.clone(),
+                                            nickname,
                                             remote_addr: src,
-                                            path_kind: peer.path_kind,
+                                            path_kind,
                                         });
                                     }
                                     Err(_) => {
@@ -576,17 +620,35 @@ pub fn start_host_network(
                             }
                         }
                     }
+                    draining_outbound.retain(|h| !h.is_finished());
                     for (sid, reason) in dead {
-                        let had_channel = peers.remove(&sid).is_some_and(|p| p.channel.is_some());
-                        if had_channel {
-                            let _ = evt_tx.send(HostNetEvent::PeerDisconnected {
-                                session_id: sid,
-                                reason,
-                            });
+                        if let Some(peer) = peers.remove(&sid) {
+                            let had_channel = peer.channel.is_some();
+                            if let Some(h) = peer.outbound_handle {
+                                draining_outbound.push(h);
+                            }
+                            if had_channel {
+                                let _ = evt_tx.send(HostNetEvent::PeerDisconnected {
+                                    session_id: sid,
+                                    reason,
+                                });
+                            }
                         }
                     }
                 }
             }
+        }
+
+        sock.shutdown();
+        for (_, peer) in peers.drain() {
+            if let Some(h) = peer.outbound_handle {
+                draining_outbound.push(h);
+            }
+        }
+        drop(pkt_rx);
+        reader_guard.shutdown().await;
+        for h in draining_outbound {
+            let _ = h.await;
         }
     });
 

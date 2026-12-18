@@ -67,6 +67,36 @@ fn seat_manager_allocation_retention_and_swap() {
 }
 
 #[test]
+fn seat_manager_host_p1_reclaim_relocates_or_rejects_cleanly() {
+    let t0 = Instant::now();
+    let mut mgr = SeatManager::new(false);
+
+    let pk1 = [11u8; 32];
+    let pk2 = [12u8; 32];
+    let pk3 = [13u8; 32];
+    let pk4 = [14u8; 32];
+
+    assert_eq!(mgr.assign_guest(1, pk1, "P1Guest".into(), t0), Some(SeatId::Seat1));
+    // Reclaiming P1 moves existing guest from P1 -> P2 with single ownership
+    let moved = mgr.set_host_occupies_p1(true, t0).unwrap();
+    assert_eq!(moved, Some((1, SeatId::Seat1, SeatId::Seat2)));
+    assert!(mgr.host_occupies_p1());
+    assert_eq!(mgr.guest_seat(1), Some(SeatId::Seat2));
+    let snap = mgr.snapshot();
+    assert!(snap[0].occupied_by_host && snap[0].guest_session_id.is_none());
+    assert!(!snap[1].occupied_by_host && snap[1].guest_session_id == Some(1));
+
+    // Release P1, fill all 4 seats with active guests -> reclaiming P1 must be rejected cleanly
+    assert_eq!(mgr.set_host_occupies_p1(false, t0).unwrap(), None);
+    assert_eq!(mgr.assign_guest(2, pk2, "G2".into(), t0), Some(SeatId::Seat1));
+    assert_eq!(mgr.assign_guest(3, pk3, "G3".into(), t0), Some(SeatId::Seat3));
+    assert_eq!(mgr.assign_guest(4, pk4, "G4".into(), t0), Some(SeatId::Seat4));
+    assert!(mgr.set_host_occupies_p1(true, t0).is_err());
+    assert!(!mgr.host_occupies_p1());
+    assert_eq!(mgr.guest_seat(2), Some(SeatId::Seat1));
+}
+
+#[test]
 fn keyboard_gamepad_mapper_normalizes_diagonals_and_resets() {
     let mut mapper = KeyboardGamepadMapper::new(KeyboardGamepadMap::default());
     // Press W + D simultaneously -> diagonal length should be normalized (~23170 instead of 32767)

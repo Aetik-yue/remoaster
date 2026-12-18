@@ -50,8 +50,69 @@ impl SeatManager {
         }
     }
 
-    pub fn set_host_occupies_p1(&mut self, occupies: bool) {
-        self.host_occupies_p1 = occupies;
+    pub fn set_host_occupies_p1(
+        &mut self,
+        occupies: bool,
+        now: Instant,
+    ) -> Result<Option<(u32, SeatId, SeatId)>, String> {
+        self.prune_expired(now);
+        if !occupies {
+            self.host_occupies_p1 = false;
+            return Ok(None);
+        }
+        if self.host_occupies_p1 {
+            return Ok(None);
+        }
+
+        if let Some(p1_guest_sid) = self.session_for_seat(SeatId::Seat1) {
+            let target = [SeatId::Seat2, SeatId::Seat3, SeatId::Seat4]
+                .into_iter()
+                .find(|&s| !self.is_seat_taken(s))
+                .or_else(|| {
+                    [SeatId::Seat2, SeatId::Seat3, SeatId::Seat4]
+                        .into_iter()
+                        .find(|&s| self.session_for_seat(s).is_none())
+                });
+
+            let Some(new_seat) = target else {
+                return Err(
+                    "P2～P4 席位已全部被在线好友占用，无法收回 P1，请先移出一位好友或调整席位"
+                        .into(),
+                );
+            };
+
+            self.release_reserved_seat(new_seat);
+            self.release_reserved_seat(SeatId::Seat1);
+            if let Some(entry) = self.guests_by_session.get_mut(&p1_guest_sid) {
+                entry.seat = new_seat;
+            }
+            self.host_occupies_p1 = true;
+            return Ok(Some((p1_guest_sid, SeatId::Seat1, new_seat)));
+        }
+
+        if let Some((reserved_pk, expires_at)) = self
+            .reserved_by_pubkey
+            .iter()
+            .find(|(_, r)| r.seat == SeatId::Seat1)
+            .map(|(pk, r)| (*pk, r.expires_at))
+        {
+            self.reserved_by_pubkey.remove(&reserved_pk);
+            if let Some(fallback_seat) = [SeatId::Seat2, SeatId::Seat3, SeatId::Seat4]
+                .into_iter()
+                .find(|&s| !self.is_seat_taken(s))
+            {
+                self.reserved_by_pubkey.insert(
+                    reserved_pk,
+                    ReservedSeat {
+                        seat: fallback_seat,
+                        expires_at,
+                    },
+                );
+            }
+        }
+
+        self.host_occupies_p1 = true;
+        Ok(None)
     }
 
     pub fn host_occupies_p1(&self) -> bool {
@@ -121,6 +182,8 @@ impl SeatManager {
             .map(|g| g.session_id)
             && let Some(other) = self.guests_by_session.get_mut(&other_sid) {
                 other.seat = current_seat;
+            } else {
+                self.release_reserved_seat(target_seat);
             }
         if let Some(me) = self.guests_by_session.get_mut(&session_id) {
             me.seat = target_seat;
@@ -182,6 +245,13 @@ impl SeatManager {
         self.guests_by_session
             .values()
             .find(|g| g.seat == seat)
+            .map(|g| g.session_id)
+    }
+
+    pub fn session_for_pubkey(&self, pubkey: &[u8; 32]) -> Option<u32> {
+        self.guests_by_session
+            .values()
+            .find(|g| &g.pubkey == pubkey)
             .map(|g| g.session_id)
     }
 

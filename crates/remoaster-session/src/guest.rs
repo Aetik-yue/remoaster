@@ -11,8 +11,9 @@ use remoaster_media::{
     AudioPlayer, HudStats, MediaGuestPlayer, MfH264Decoder, PlayerWindowEvent,
 };
 use remoaster_net::{
-    GuestNetEvent, GuestNetHandle, PreparedStunJoin, connect_guest_direct,
-    connect_guest_with_prepared, prepare_stun_join,
+    GuestNetEvent, GuestNetHandle, PeerKeypair, PreparedStunJoin, connect_guest_direct,
+    connect_guest_direct_with_keypair, connect_guest_with_prepared, prepare_stun_join,
+    prepare_stun_join_with_keypair,
 };
 use remoaster_proto::{
     AppMessage, AssembledFrame, AudioMuteReason, ControlMessage, FrameReassembler, GamepadPacket,
@@ -100,6 +101,22 @@ pub async fn prepare_guest_stun_join(
     Ok((prep, summary))
 }
 
+pub async fn prepare_guest_stun_join_with_keypair(
+    host_token: &str,
+    stun_servers: &[String],
+    keypair: PeerKeypair,
+) -> Result<(PreparedStunJoin, StunJoinPrepResult), SessionError> {
+    let prep = prepare_stun_join_with_keypair(host_token, stun_servers, Some(keypair)).await?;
+    let summary = StunJoinPrepResult {
+        answer_token: prep.answer_token.clone(),
+        host_nat_type: prep.host_token.nat_type,
+        guest_nat_type: prep.guest_nat_type,
+        both_symmetric_warning: prep.both_symmetric_warning,
+        requires_pin: prep.host_token.requires_pin,
+    };
+    Ok((prep, summary))
+}
+
 pub async fn start_guest_direct(
     target_addrs: Vec<std::net::SocketAddr>,
     config: GuestJoinConfig,
@@ -110,6 +127,23 @@ pub async fn start_guest_direct(
         config.nickname.clone(),
         config.pin.clone(),
         Duration::from_secs(5),
+    )
+    .await?;
+    spawn_guest_session(net, net_rx, config, ui_tx)
+}
+
+pub async fn start_guest_direct_with_keypair(
+    target_addrs: Vec<std::net::SocketAddr>,
+    config: GuestJoinConfig,
+    ui_tx: mpsc::UnboundedSender<SessionEvent>,
+    keypair: PeerKeypair,
+) -> Result<GuestSessionHandle, SessionError> {
+    let (net, net_rx) = connect_guest_direct_with_keypair(
+        target_addrs,
+        config.nickname.clone(),
+        config.pin.clone(),
+        Duration::from_secs(5),
+        keypair,
     )
     .await?;
     spawn_guest_session(net, net_rx, config, ui_tx)
@@ -258,10 +292,15 @@ fn spawn_guest_session(
 
         let mut input_tick = tokio::time::interval(Duration::from_millis(4));
         let mut audio_player = audio_player_opt;
+        let mut disconnect_reply: Option<oneshot::Sender<()>> = None;
 
         loop {
             tokio::select! {
-                Some(cmd) = cmd_rx.recv() => {
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        net.disconnect().await;
+                        break;
+                    };
                     match cmd {
                         GuestCmd::SetKeyboardGamepad { enabled, map } => {
                             let was_enabled = kbm_gamepad_on;
@@ -311,13 +350,16 @@ fn spawn_guest_session(
                         }
                         GuestCmd::Disconnect(reply) => {
                             net.disconnect().await;
-                            let _ = reply.send(());
+                            disconnect_reply = Some(reply);
                             break;
                         }
                     }
                 }
 
-                Some(ev) = net_rx.recv() => {
+                ev_opt = net_rx.recv() => {
+                    let Some(ev) = ev_opt else {
+                        break;
+                    };
                     match ev {
                         GuestNetEvent::Connected { room_name, path_kind, .. } => {
                             let mut st = latest_bg.lock();
@@ -397,6 +439,9 @@ fn spawn_guest_session(
                                             }
                                             let snap = st.clone();
                                             drop(st);
+                                            if let Some(ref p) = player_opt {
+                                                p.lock().update_hud(build_hud_stats(&snap));
+                                            }
                                             let _ = ui_tx.send(SessionEvent::GuestUpdated(snap));
                                         }
                                         ControlMessage::AudioStatus { muted, reason } => {
@@ -405,6 +450,9 @@ fn spawn_guest_session(
                                             st.audio_mute_reason = reason;
                                             let snap = st.clone();
                                             drop(st);
+                                            if let Some(ref p) = player_opt {
+                                                p.lock().update_hud(build_hud_stats(&snap));
+                                            }
                                             let _ = ui_tx.send(SessionEvent::GuestUpdated(snap));
                                         }
                                         ControlMessage::Rumble { large_motor, small_motor, .. } => {
@@ -550,6 +598,10 @@ fn spawn_guest_session(
         let mut st = latest_bg.lock();
         st.connected = false;
         let _ = ui_tx.send(SessionEvent::GuestUpdated(st.clone()));
+        drop(st);
+        if let Some(reply) = disconnect_reply {
+            let _ = reply.send(());
+        }
     });
 
     Ok(handle)

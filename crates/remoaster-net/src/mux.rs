@@ -11,7 +11,8 @@ use remoaster_proto::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::candidates::collect_local_candidates;
 use crate::crypto::EncryptedChannel;
@@ -36,6 +37,33 @@ pub struct StunProbeReport {
     pub candidates: Vec<CandidateAddr>,
 }
 
+/// Guard owning the UDP reader background tasks for a `MuxUdpSocket`.
+/// Dropping or shutting down this guard signals the reader loops to exit promptly
+/// so the underlying UDP ports are released without lingering references.
+#[must_use = "dropping MuxReaderGuard stops the UDP reader tasks"]
+pub struct MuxReaderGuard {
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl MuxReaderGuard {
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for MuxReaderGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
 /// Multiplexed IPv4 + optional IPv6 UDP socket sharing local ports across STUN probing,
 /// UDP hole punching, Noise handshakes, and prioritized encrypted media/input frames.
 pub struct MuxUdpSocket {
@@ -44,6 +72,7 @@ pub struct MuxUdpSocket {
     v4_port: u16,
     v6_port: Option<u16>,
     pending_stun: Arc<Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl MuxUdpSocket {
@@ -63,13 +92,25 @@ impl MuxUdpSocket {
             Err(_) => (None, None),
         };
 
+        let (shutdown_tx, _) = watch::channel(false);
+
         Ok(Self {
             v4,
             v6,
             v4_port,
             v6_port,
             pending_stun: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_tx,
         })
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.pending_stun.lock().clear();
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub fn local_v4_port(&self) -> u16 {
@@ -96,20 +137,28 @@ impl MuxUdpSocket {
         }
     }
 
-    pub fn spawn_reader(&self, out_tx: mpsc::Sender<(SocketAddr, WirePacket)>) {
+    pub fn spawn_reader(&self, out_tx: mpsc::Sender<(SocketAddr, WirePacket)>) -> MuxReaderGuard {
+        let mut tasks = Vec::with_capacity(2);
         let v4 = Arc::clone(&self.v4);
         let stun_map = Arc::clone(&self.pending_stun);
         let tx4 = out_tx.clone();
-        tokio::spawn(async move {
-            read_socket_loop(v4, stun_map, tx4).await;
-        });
+        let rx4 = self.subscribe_shutdown();
+        tasks.push(tokio::spawn(async move {
+            read_socket_loop(v4, stun_map, tx4, rx4).await;
+        }));
 
         if let Some(ref v6) = self.v6 {
             let v6_clone = Arc::clone(v6);
             let stun_map = Arc::clone(&self.pending_stun);
-            tokio::spawn(async move {
-                read_socket_loop(v6_clone, stun_map, out_tx).await;
-            });
+            let rx6 = self.subscribe_shutdown();
+            tasks.push(tokio::spawn(async move {
+                read_socket_loop(v6_clone, stun_map, out_tx, rx6).await;
+            }));
+        }
+
+        MuxReaderGuard {
+            shutdown_tx: self.shutdown_tx.clone(),
+            tasks,
         }
     }
 
@@ -129,6 +178,7 @@ impl MuxUdpSocket {
             stun_servers.to_vec()
         };
 
+        let mut probed_targets = Vec::new();
         let mut waiters = Vec::new();
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -139,6 +189,10 @@ impl MuxUdpSocket {
             }
             if let Ok(Ok(mut addrs)) = tokio::time::timeout(rem, tokio::net::lookup_host(&server)).await
                 && let Some(target) = addrs.find(|a| a.is_ipv4()) {
+                    if probed_targets.contains(&target) {
+                        continue;
+                    }
+                    probed_targets.push(target);
                     let mut tx_id = [0u8; 12];
                     rand::thread_rng().fill_bytes(&mut tx_id);
                     let req = build_binding_request(tx_id);
@@ -149,6 +203,9 @@ impl MuxUdpSocket {
                 }
         }
 
+        // Preserve every STUN server's independent observation for NAT classification,
+        // then deduplicate mapped addresses when building report/candidate lists.
+        let mut raw_mapped_addrs = Vec::new();
         let mut mapped_addrs = Vec::new();
         for (tx_id, rx) in waiters {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -157,6 +214,7 @@ impl MuxUdpSocket {
                 continue;
             }
             if let Ok(Ok(mapped)) = tokio::time::timeout(rem, rx).await {
+                raw_mapped_addrs.push(mapped);
                 if !mapped_addrs.contains(&mapped) {
                     mapped_addrs.push(mapped);
                 }
@@ -165,7 +223,7 @@ impl MuxUdpSocket {
             }
         }
 
-        let nat_type = classify_nat(&mapped_addrs, &local_addrs);
+        let nat_type = classify_nat(&raw_mapped_addrs, &local_addrs);
         let mut candidates = local_cands;
         for addr in &mapped_addrs {
             let cand = CandidateAddr {
@@ -189,10 +247,20 @@ async fn read_socket_loop(
     sock: Arc<UdpSocket>,
     pending_stun: Arc<Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>>,
     out_tx: mpsc::Sender<(SocketAddr, WirePacket)>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let mut buf = vec![0u8; MAX_WIRE_PACKET_BYTES + 128];
     loop {
-        match sock.recv_from(&mut buf).await {
+        let recv_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
+            _ = out_tx.closed() => break,
+            res = sock.recv_from(&mut buf) => res,
+        };
+        match recv_res {
             Ok((len, src)) => {
                 let slice = &buf[..len];
                 if is_stun_packet(slice) {
@@ -202,10 +270,16 @@ async fn read_socket_loop(
                         }
                     continue;
                 }
-                if let Ok(pkt) = WirePacket::decode(slice)
-                    && out_tx.send((src, pkt)).await.is_err() {
+                if let Ok(pkt) = WirePacket::decode(slice) {
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|&stopped| stopped) => false,
+                        res = out_tx.send((src, pkt)) => res.is_ok(),
+                    };
+                    if !send_ok {
                         break;
                     }
+                }
             }
             Err(e) => {
                 // Ignore transient Windows ICMP Port Unreachable errors (WSAECONNRESET = 10054)
@@ -264,10 +338,23 @@ pub fn spawn_outbound_loop(
     remote_addr: Arc<Mutex<SocketAddr>>,
     channel: Arc<Mutex<EncryptedChannel>>,
 ) -> mpsc::UnboundedSender<AppMessage> {
+    spawn_outbound_loop_managed(session_id, sock, remote_addr, channel).0
+}
+
+pub(crate) fn spawn_outbound_loop_managed(
+    session_id: u32,
+    sock: Arc<MuxUdpSocket>,
+    remote_addr: Arc<Mutex<SocketAddr>>,
+    channel: Arc<Mutex<EncryptedChannel>>,
+) -> (mpsc::UnboundedSender<AppMessage>, JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
-    tokio::spawn(async move {
+    let mut shutdown_rx = sock.subscribe_shutdown();
+    let handle = tokio::spawn(async move {
         let mut sched = PriorityScheduler::default();
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             while let Ok(msg) = rx.try_recv() {
                 sched.enqueue(msg);
             }
@@ -297,6 +384,8 @@ pub fn spawn_outbound_loop(
                 PopDecision::WaitUntil(deadline) => {
                     let wait_dur = deadline.saturating_duration_since(now);
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
                         maybe_msg = rx.recv() => {
                             match maybe_msg {
                                 Some(msg) => sched.enqueue(msg),
@@ -307,13 +396,19 @@ pub fn spawn_outbound_loop(
                     }
                 }
                 PopDecision::Empty => {
-                    match rx.recv().await {
-                        Some(msg) => sched.enqueue(msg),
-                        None => break,
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
+                        maybe_msg = rx.recv() => {
+                            match maybe_msg {
+                                Some(msg) => sched.enqueue(msg),
+                                None => break,
+                            }
+                        }
                     }
                 }
             }
         }
     });
-    tx
+    (tx, handle)
 }

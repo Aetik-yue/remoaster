@@ -16,9 +16,10 @@ pub use discovery::{DiscoveredRoom, default_discovery_port, run_lan_broadcaster,
 pub use error::NetError;
 pub use guest_transport::{
     GuestNetEvent, GuestNetHandle, PreparedStunJoin, connect_guest_direct,
-    connect_guest_with_prepared, prepare_stun_join,
+    connect_guest_direct_with_keypair, connect_guest_with_prepared, prepare_stun_join,
+    prepare_stun_join_with_keypair,
 };
 pub use host_transport::{HostNetEvent, HostNetHandle, SessionId, start_host_network};
-pub use mux::{MuxUdpSocket, StunProbeReport};
+pub use mux::{MuxReaderGuard, MuxUdpSocket, StunProbeReport};
 pub use scheduler::{PopDecision, PriorityScheduler};
 pub use stun::{DEFAULT_STUN_SERVERS, build_binding_request, classify_nat, is_stun_packet, parse_binding_response};

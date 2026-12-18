@@ -8,9 +8,10 @@ use remoaster_net::{default_discovery_port, scan_lan_rooms};
 use types::DiscoveredRoomDto;
 
 pub use guest::{
-    GuestSessionHandle, prepare_guest_stun_join, start_guest_direct, start_guest_with_prepared,
+    GuestSessionHandle, prepare_guest_stun_join, prepare_guest_stun_join_with_keypair,
+    start_guest_direct, start_guest_direct_with_keypair, start_guest_with_prepared,
 };
-pub use host::{HostSessionHandle, start_host_session};
+pub use host::{HostSessionHandle, start_host_session, validate_host_config};
 pub use types::{
     AudioSourceConfig, CaptureSourceConfig, DiscoveredRoomDto as LanRoomInfo, GuestJoinConfig,
     GuestStatusSnapshot, HostConfig, HostStatusSnapshot, QualityPreset, SeatSnapshot,

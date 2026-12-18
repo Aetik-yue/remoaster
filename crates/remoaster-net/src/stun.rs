@@ -143,8 +143,8 @@ pub fn classify_nat(
         return NatType::OpenInternet;
     }
     if mapped_addrs.len() >= 2 {
-        let all_same_port = mapped_addrs.iter().all(|a| a.port() == first.port());
-        if all_same_port {
+        let all_same_mapping = mapped_addrs.iter().all(|a| *a == first);
+        if all_same_mapping {
             NatType::Cone
         } else {
             NatType::Symmetric

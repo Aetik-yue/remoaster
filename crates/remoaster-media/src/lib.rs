@@ -15,7 +15,7 @@ pub use audio::{
 pub use capture_dxgi::DxgiDisplayCapturer;
 pub use capture_wgc::{
     ProcessInfo, WgcWindowCapturer, WindowInfo, enumerate_capturable_windows,
-    enumerate_running_processes, query_window_bounds,
+    enumerate_running_processes, is_window_alive, query_window_bounds,
 };
 pub use d3d::{
     GpuVideoProcessor, MonitorInfo, compute_letterbox_rects, create_d3d11_device_for_adapter,

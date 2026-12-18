@@ -168,6 +168,31 @@ export const HostView: React.FC<HostViewProps> = ({
   const audioLabel =
     audioKind === "process" ? "进程防回声" : audioKind === "system" ? "系统音频" : "静音";
 
+  const hasValidWindow =
+    selectedWindowHwnd !== 0 &&
+    (diag?.windows.some((w) => w.hwnd === selectedWindowHwnd) ?? false);
+  const hasValidProcess =
+    selectedAudioPid > 0 &&
+    ((diag?.processes.some((p) => p.pid === selectedAudioPid) ||
+      diag?.windows.some((w) => w.pid === selectedAudioPid)) ??
+      false);
+  const hasValidMonitor = diag === null || diag.monitors.length > 0;
+  const windowSelectionMissing = captureKind === "window" && !hasValidWindow;
+  const processSelectionMissing = audioKind === "process" && !hasValidProcess;
+  const monitorSelectionMissing = captureKind === "monitor" && !hasValidMonitor;
+
+  const startBlockedReason = windowSelectionMissing
+    ? diag === null
+      ? "正在检测可用窗口，请稍候..."
+      : "未选定有效游戏窗口，请先运行游戏并刷新选择（已禁止自动回退整屏）"
+    : processSelectionMissing
+    ? diag === null
+      ? "正在检测可用音频进程，请稍候..."
+      : "未选定有效音频进程，请重新选择目标进程或改为静音（已禁止自动回退系统音频）"
+    : monitorSelectionMissing
+    ? "未检测到可用显示器，请刷新环境检测"
+    : null;
+
   if (!hostStatus?.running) {
     return (
       <>
@@ -255,6 +280,13 @@ export const HostView: React.FC<HostViewProps> = ({
                     emptyText="未发现可捕获窗口，请先运行游戏"
                     ariaLabel="选择游戏窗口"
                   />
+                  {windowSelectionMissing && (
+                    <span className="field-hint" style={{ color: "var(--amber, #f59e0b)" }}>
+                      {diag === null
+                        ? "正在检测可捕获窗口，完成后才能开启单窗口共享"
+                        : "当前未选定有效窗口，禁止开房（不会自动切换到整屏共享）"}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -289,6 +321,13 @@ export const HostView: React.FC<HostViewProps> = ({
                     emptyText="暂无运行中音频进程"
                     ariaLabel="目标游戏进程"
                   />
+                  {processSelectionMissing && (
+                    <span className="field-hint" style={{ color: "var(--amber, #f59e0b)" }}>
+                      {diag === null
+                        ? "正在检测运行中进程，完成后才能开启进程音频采集"
+                        : "当前未选定有效进程，请重新选择或切换为静音（不会自动切换到系统音频）"}
+                    </span>
+                  )}
                 </div>
               )}
             </section>
@@ -353,13 +392,14 @@ export const HostView: React.FC<HostViewProps> = ({
 
           <div className="row" style={{ gap: 14 }}>
             <span className="launch-summary-text">
-              {currentQuality?.shortLabel ?? quality} · {(bitrateKbps / 1000).toFixed(1)} Mbps ·{" "}
-              {audioLabel}
+              {startBlockedReason ??
+                `${currentQuality?.shortLabel ?? quality} · ${(bitrateKbps / 1000).toFixed(1)} Mbps · ${audioLabel}`}
             </span>
             <button
               type="button"
               className="btn btn-primary btn-lg"
-              disabled={busy}
+              disabled={busy || startBlockedReason !== null}
+              title={startBlockedReason ?? undefined}
               onClick={onStartHost}
             >
               <Play size={14} fill="currentColor" />

@@ -339,3 +339,84 @@ async fn stun_token_exchange_hole_punch_flow_on_loopback() {
     guest.disconnect().await;
     host.shutdown();
 }
+
+#[tokio::test]
+async fn guest_answer_includes_stun_mapping_from_active_reader() {
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let servers = [server.local_addr().unwrap().to_string()];
+    let responder = tokio::spawn(async move {
+        for _ in 0..2 {
+            let mut buf = [0u8; 64];
+            let (_, src) = server.recv_from(&mut buf).await.unwrap();
+            let mut reply = vec![1, 1, 0, 12];
+            reply.extend_from_slice(&buf[4..20]);
+            reply.extend_from_slice(&[0, 1, 0, 8, 0, 1, 0x9c, 0x40, 203, 0, 113, 9]);
+            server.send_to(&reply, src).await.unwrap();
+        }
+    });
+
+    let (host, _) = start_host_network("stun-qa".into(), Some(0), None).unwrap();
+    let (invite, report) = host.create_invite_token(&servers).await.unwrap();
+    let guest = prepare_stun_join(&invite, &servers).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), responder)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let token = ConnectToken::decode(&guest.answer_token).unwrap();
+    let mapped: Vec<SocketAddr> = token
+        .candidates
+        .iter()
+        .filter(|c| c.kind == CandidateKind::StunMapped)
+        .map(|c| c.addr)
+        .collect();
+    host.shutdown();
+    assert_eq!(report.mapped_addrs.len(), 1);
+    assert_eq!(mapped, report.mapped_addrs);
+}
+
+#[tokio::test]
+async fn matching_stun_servers_diagnose_cone_nat() {
+    let mut servers = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        servers.push(server.local_addr().unwrap().to_string());
+        tasks.push(tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_, src) = server.recv_from(&mut buf).await.unwrap();
+            let mut reply = vec![1, 1, 0, 12];
+            reply.extend_from_slice(&buf[4..20]);
+            reply.extend_from_slice(&[0, 1, 0, 8, 0, 1, 0x9c, 0x40, 203, 0, 113, 9]);
+            server.send_to(&reply, src).await.unwrap();
+        }));
+    }
+
+    let (host, _) = start_host_network("nat-qa".into(), Some(0), None).unwrap();
+    let (_, report) = host.create_invite_token(&servers).await.unwrap();
+    for t in tasks {
+        tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    host.shutdown();
+    assert_eq!(report.mapped_addrs.len(), 1);
+    assert_eq!(report.nat_type, NatType::Cone);
+}
+
+#[tokio::test]
+async fn host_shutdown_releases_udp_port_promptly() {
+    let (host, mut rx) = start_host_network("port-qa".into(), Some(0), None).unwrap();
+    let port = host.local_v4_port();
+    host.shutdown();
+    drop(host);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rebound = std::net::UdpSocket::bind(("0.0.0.0", port));
+    assert!(rebound.is_ok(), "UDP port {port} should be released after shutdown: {rebound:?}");
+}

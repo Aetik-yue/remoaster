@@ -106,10 +106,25 @@ export default function App() {
         includeEncoderProbe: probeEncoder,
       });
       setDiag(res);
-      if (res.windows.length > 0) {
-        setSelectedWindowHwnd((cur) => (cur === 0 ? res.windows[0].hwnd : cur));
-        setSelectedAudioPid((cur) => (cur === 0 ? res.windows[0].pid : cur));
-      }
+      setSelectedMonitor((cur) =>
+        res.monitors.length > 0 && !res.monitors.some((m) => m.index === cur)
+          ? res.monitors[0].index
+          : cur
+      );
+      setSelectedWindowHwnd((cur) => {
+        if (cur !== 0 && res.windows.some((w) => w.hwnd === cur)) return cur;
+        return res.windows.length > 0 ? res.windows[0].hwnd : 0;
+      });
+      setSelectedAudioPid((cur) => {
+        if (
+          cur > 0 &&
+          (res.processes.some((p) => p.pid === cur) || res.windows.some((w) => w.pid === cur))
+        ) {
+          return cur;
+        }
+        if (res.windows.length > 0) return res.windows[0].pid;
+        return res.processes.length > 0 ? res.processes[0].pid : 0;
+      });
       if (res.xinput_indices.length === 0) {
         setSelectedXInput(null);
       } else {
@@ -254,21 +269,48 @@ export default function App() {
   };
 
   const buildHostConfig = (): HostConfig => {
-    const capture: CaptureSourceConfig =
-      captureKind === "window" && selectedWindowHwnd !== 0
-        ? {
-            kind: "Window",
-            hwnd: selectedWindowHwnd,
-            pid: diag?.windows.find((w) => w.hwnd === selectedWindowHwnd)?.pid ?? 0,
-          }
-        : { kind: "Monitor", monitor_index: selectedMonitor };
+    let capture: CaptureSourceConfig;
+    if (captureKind === "window") {
+      const selectedWindow =
+        selectedWindowHwnd !== 0
+          ? diag?.windows.find((w) => w.hwnd === selectedWindowHwnd) ?? null
+          : null;
+      if (!selectedWindow) {
+        throw new Error(
+          "未选定有效的游戏窗口，请先运行游戏并刷新选择窗口（已禁止自动回退到整屏共享）"
+        );
+      }
+      capture = {
+        kind: "Window",
+        hwnd: selectedWindow.hwnd,
+        pid: selectedWindow.pid,
+      };
+    } else {
+      if (diag && diag.monitors.length === 0) {
+        throw new Error("未检测到可用显示器，请刷新环境检测后重试");
+      }
+      capture = { kind: "Monitor", monitor_index: selectedMonitor };
+    }
 
-    const audio: AudioSourceConfig =
-      audioKind === "process" && selectedAudioPid > 0
-        ? { kind: "ProcessTree", pid: selectedAudioPid }
-        : audioKind === "disabled"
-        ? { kind: "Disabled" }
-        : { kind: "SystemLoopback" };
+    let audio: AudioSourceConfig;
+    if (audioKind === "process") {
+      const hasValidProcess =
+        selectedAudioPid > 0 &&
+        Boolean(
+          diag?.processes.some((p) => p.pid === selectedAudioPid) ||
+            diag?.windows.some((w) => w.pid === selectedAudioPid)
+        );
+      if (!hasValidProcess) {
+        throw new Error(
+          "未选定有效的游戏音频进程，请重新选择目标进程或改为静音（已禁止自动回退到系统音频）"
+        );
+      }
+      audio = { kind: "ProcessTree", pid: selectedAudioPid };
+    } else if (audioKind === "disabled") {
+      audio = { kind: "Disabled" };
+    } else {
+      audio = { kind: "SystemLoopback" };
+    }
 
     return {
       room_name: roomName.trim() || "Remoaster 房间",
@@ -303,10 +345,18 @@ export default function App() {
   };
 
   const handleStartHost = async () => {
+    let config: HostConfig;
+    try {
+      config = buildHostConfig();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setBanner({ kind: "error", text: msg });
+      return;
+    }
     setBusy(true);
     setBanner(null);
     try {
-      const snap = await invoke<HostStatusSnapshot>("host_start", { config: buildHostConfig() });
+      const snap = await invoke<HostStatusSnapshot>("host_start", { config });
       setHostStatus(snap);
     } catch (e) {
       setBanner({ kind: "error", text: `开房失败: ${String(e)}` });

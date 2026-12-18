@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -9,15 +9,67 @@ use remoaster_proto::{
     AppMessage, AuthMode, CandidateKind, ConnectToken, NatType, NetPathKind, PROTOCOL_VERSION,
     TokenRole, WirePacket,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::candidates::compute_punch_mac;
 use crate::crypto::{EncryptedChannel, PeerKeypair, build_handshake, derive_pin_psk};
 use crate::error::NetError;
-use crate::mux::{MuxUdpSocket, classify_socket_addr, now_micros, spawn_outbound_loop};
+use crate::mux::{
+    MuxReaderGuard, MuxUdpSocket, classify_socket_addr, now_micros, spawn_outbound_loop_managed,
+};
 
 const GUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
+const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(600);
+
+struct CachedGuestIdentity {
+    keypair: PeerKeypair,
+    active: Weak<()>,
+    last_used: Instant,
+}
+
+type IdentityCacheKey = (Vec<SocketAddr>, String);
+
+fn direct_identity_cache() -> &'static Mutex<HashMap<IdentityCacheKey, Vec<CachedGuestIdentity>>> {
+    static CACHE: OnceLock<Mutex<HashMap<IdentityCacheKey, Vec<CachedGuestIdentity>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acquire_direct_identity(
+    target_addrs: &[SocketAddr],
+    nickname: &str,
+) -> Result<(PeerKeypair, Arc<()>), NetError> {
+    let mut normalized_addrs = target_addrs.to_vec();
+    normalized_addrs.sort_unstable();
+    normalized_addrs.dedup();
+    let normalized_nick: String = nickname.trim().chars().take(24).collect();
+    let key = (normalized_addrs, normalized_nick);
+
+    let now = Instant::now();
+    let mut cache = direct_identity_cache().lock();
+    cache.retain(|_, entries| {
+        entries.retain(|e| e.active.strong_count() > 0 || now.duration_since(e.last_used) < IDENTITY_CACHE_TTL);
+        !entries.is_empty()
+    });
+
+    let entries = cache.entry(key).or_default();
+    if let Some(existing) = entries.iter_mut().find(|e| e.active.strong_count() == 0) {
+        let lease = Arc::new(());
+        existing.active = Arc::downgrade(&lease);
+        existing.last_used = now;
+        return Ok((existing.keypair.clone(), lease));
+    }
+
+    let keypair = PeerKeypair::generate()?;
+    let lease = Arc::new(());
+    entries.push(CachedGuestIdentity {
+        keypair: keypair.clone(),
+        active: Arc::downgrade(&lease),
+        last_used: now,
+    });
+    Ok((keypair, lease))
+}
 
 #[derive(Debug)]
 pub enum GuestNetEvent {
@@ -44,6 +96,7 @@ pub enum GuestNetEvent {
 pub struct GuestNetHandle {
     outbound_tx: mpsc::UnboundedSender<AppMessage>,
     shutdown_tx: mpsc::Sender<()>,
+    done_rx: watch::Receiver<bool>,
     session_id: u32,
     path_kind: NetPathKind,
 }
@@ -67,6 +120,8 @@ impl GuestNetHandle {
         ));
         tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = self.shutdown_tx.send(()).await;
+        let mut done = self.done_rx.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&d| d)).await;
     }
 }
 
@@ -77,11 +132,21 @@ pub struct PreparedStunJoin {
     pub answer_token: String,
     pub guest_nat_type: NatType,
     pub both_symmetric_warning: bool,
+    pkt_rx: mpsc::Receiver<(SocketAddr, WirePacket)>,
+    reader_guard: MuxReaderGuard,
 }
 
 pub async fn prepare_stun_join(
     host_token_str: &str,
     stun_servers: &[String],
+) -> Result<PreparedStunJoin, NetError> {
+    prepare_stun_join_with_keypair(host_token_str, stun_servers, None).await
+}
+
+pub async fn prepare_stun_join_with_keypair(
+    host_token_str: &str,
+    stun_servers: &[String],
+    keypair: Option<PeerKeypair>,
 ) -> Result<PreparedStunJoin, NetError> {
     let host_token = ConnectToken::decode(host_token_str)?;
     if host_token.role != TokenRole::Host {
@@ -91,7 +156,13 @@ pub async fn prepare_stun_join(
     }
 
     let sock = Arc::new(MuxUdpSocket::bind(0)?);
-    let keypair = PeerKeypair::generate()?;
+    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
+    let reader_guard = sock.spawn_reader(pkt_tx);
+
+    let keypair = match keypair {
+        Some(kp) => kp,
+        None => PeerKeypair::generate()?,
+    };
     let report = sock
         .probe_candidates(stun_servers, Duration::from_millis(400))
         .await;
@@ -126,6 +197,8 @@ pub async fn prepare_stun_join(
         answer_token: answer.encode()?,
         guest_nat_type: report.nat_type,
         both_symmetric_warning,
+        pkt_rx,
+        reader_guard,
     })
 }
 
@@ -135,11 +208,41 @@ pub async fn connect_guest_direct(
     pin: Option<String>,
     timeout: Duration,
 ) -> Result<(GuestNetHandle, mpsc::UnboundedReceiver<GuestNetEvent>), NetError> {
+    let (keypair, lease) = acquire_direct_identity(&target_addrs, &nickname)?;
     let sock = Arc::new(MuxUdpSocket::bind(0)?);
-    let keypair = PeerKeypair::generate()?;
+    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
+    let reader_guard = sock.spawn_reader(pkt_tx);
     run_guest_connect(
         sock,
         keypair,
+        pkt_rx,
+        reader_guard,
+        Some(lease),
+        target_addrs,
+        None,
+        nickname,
+        pin,
+        timeout,
+    )
+    .await
+}
+
+pub async fn connect_guest_direct_with_keypair(
+    target_addrs: Vec<SocketAddr>,
+    nickname: String,
+    pin: Option<String>,
+    timeout: Duration,
+    keypair: PeerKeypair,
+) -> Result<(GuestNetHandle, mpsc::UnboundedReceiver<GuestNetEvent>), NetError> {
+    let sock = Arc::new(MuxUdpSocket::bind(0)?);
+    let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
+    let reader_guard = sock.spawn_reader(pkt_tx);
+    run_guest_connect(
+        sock,
+        keypair,
+        pkt_rx,
+        reader_guard,
+        None,
         target_addrs,
         None,
         nickname,
@@ -155,17 +258,23 @@ pub async fn connect_guest_with_prepared(
     pin: Option<String>,
     timeout: Duration,
 ) -> Result<(GuestNetHandle, mpsc::UnboundedReceiver<GuestNetEvent>), NetError> {
-    let addrs: Vec<SocketAddr> = prepared
-        .host_token
-        .candidates
-        .iter()
-        .map(|c| c.addr)
-        .collect();
+    let PreparedStunJoin {
+        sock,
+        keypair,
+        host_token,
+        pkt_rx,
+        reader_guard,
+        ..
+    } = prepared;
+    let addrs: Vec<SocketAddr> = host_token.candidates.iter().map(|c| c.addr).collect();
     run_guest_connect(
-        prepared.sock,
-        prepared.keypair,
+        sock,
+        keypair,
+        pkt_rx,
+        reader_guard,
+        None,
         addrs,
-        Some(prepared.host_token),
+        Some(host_token),
         nickname,
         pin,
         timeout,
@@ -173,9 +282,13 @@ pub async fn connect_guest_with_prepared(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_guest_connect(
     sock: Arc<MuxUdpSocket>,
     keypair: PeerKeypair,
+    mut pkt_rx: mpsc::Receiver<(SocketAddr, WirePacket)>,
+    reader_guard: MuxReaderGuard,
+    identity_lease: Option<Arc<()>>,
     candidate_addrs: Vec<SocketAddr>,
     host_token: Option<ConnectToken>,
     nickname: String,
@@ -185,9 +298,6 @@ async fn run_guest_connect(
     if candidate_addrs.is_empty() {
         return Err(NetError::Timeout);
     }
-
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
-    sock.spawn_reader(pkt_tx);
 
     let clean_pin = pin.and_then(|p| {
         let t = p.trim().to_string();
@@ -388,7 +498,7 @@ async fn run_guest_connect(
 
     let remote_addr_arc = Arc::new(Mutex::new(chosen_addr));
     let chan_arc = Arc::new(Mutex::new(channel));
-    let outbound_tx = spawn_outbound_loop(
+    let (outbound_tx, outbound_handle) = spawn_outbound_loop_managed(
         assigned_session_id,
         Arc::clone(&sock),
         Arc::clone(&remote_addr_arc),
@@ -397,6 +507,7 @@ async fn run_guest_connect(
 
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let (done_tx, done_rx) = watch::channel(false);
 
     let _ = evt_tx.send(GuestNetEvent::Connected {
         session_id: assigned_session_id,
@@ -411,6 +522,7 @@ async fn run_guest_connect(
 
     let out_tx_loop = outbound_tx.clone();
     tokio::spawn(async move {
+        let _identity_lease = identity_lease;
         let mut last_rx = Instant::now();
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);
         let mut ping_seq: u32 = 0;
@@ -510,12 +622,21 @@ async fn run_guest_connect(
                 }
             }
         }
+
+        drop(out_tx_loop);
+        drop(pkt_rx);
+        sock.shutdown();
+        reader_guard.shutdown().await;
+        let _ = outbound_handle.await;
+        drop(_identity_lease);
+        let _ = done_tx.send(true);
     });
 
     Ok((
         GuestNetHandle {
             outbound_tx,
             shutdown_tx,
+            done_rx,
             session_id: assigned_session_id,
             path_kind,
         },

@@ -10,13 +10,13 @@ use remoaster_media::{
     EncoderInfo, MonitorInfo, ProcessInfo, WindowInfo, enumerate_capturable_windows,
     enumerate_monitors, enumerate_running_processes, probe_host_encoder,
 };
-use remoaster_net::{DEFAULT_STUN_SERVERS, PreparedStunJoin};
+use remoaster_net::{DEFAULT_STUN_SERVERS, PeerKeypair, PreparedStunJoin};
 use remoaster_proto::SeatId;
 use remoaster_session::{
     AudioSourceConfig, GuestJoinConfig, GuestSessionHandle, GuestStatusSnapshot, HostConfig,
     HostSessionHandle, HostStatusSnapshot, LanRoomInfo, SessionEvent, StunJoinPrepResult,
-    discover_lan_rooms, prepare_guest_stun_join, start_guest_direct, start_guest_with_prepared,
-    start_host_session,
+    discover_lan_rooms, prepare_guest_stun_join_with_keypair, start_guest_direct_with_keypair,
+    start_guest_with_prepared, start_host_session, validate_host_config,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -39,18 +39,34 @@ pub struct AppState {
     guest: Arc<Mutex<Option<GuestSessionHandle>>>,
     prepared_stun: Arc<Mutex<Option<PreparedStunJoin>>>,
     cached_encoder: Arc<Mutex<Option<Result<EncoderInfo, String>>>>,
+    guest_keypair: PeerKeypair,
     ui_tx: mpsc::UnboundedSender<SessionEvent>,
 }
 
 impl AppState {
     fn new(ui_tx: mpsc::UnboundedSender<SessionEvent>) -> Self {
+        let guest_keypair = PeerKeypair::generate().expect("failed to generate guest keypair");
         Self {
             host: Arc::new(Mutex::new(None)),
             guest: Arc::new(Mutex::new(None)),
             prepared_stun: Arc::new(Mutex::new(None)),
             cached_encoder: Arc::new(Mutex::new(None)),
+            guest_keypair,
             ui_tx,
         }
+    }
+}
+
+fn parse_direct_addr(addr_str: &str) -> Result<SocketAddr, String> {
+    let trimmed = addr_str.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        Ok(sa)
+    } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        Ok(SocketAddr::new(ip, remoaster_proto::DEFAULT_STREAM_PORT))
+    } else {
+        Err(format!(
+            "无效的直连地址格式: {trimmed}（示例: 192.168.1.50:47891 或 [240e:...]:47891）"
+        ))
     }
 }
 
@@ -123,17 +139,25 @@ async fn stop_active_sessions(
     }
 }
 
-#[tauri::command]
-async fn host_start(
-    state: State<'_, AppState>,
+async fn host_start_inner(
+    state: &AppState,
     config: HostConfig,
 ) -> Result<HostStatusSnapshot, String> {
+    validate_host_config(&config).map_err(|e| e.to_string())?;
     stop_active_sessions(&state.host, &state.guest).await;
 
     let handle = start_host_session(config, state.ui_tx.clone()).map_err(|e| e.to_string())?;
     let snap = handle.snapshot();
     *state.host.lock() = Some(handle);
     Ok(snap)
+}
+
+#[tauri::command]
+async fn host_start(
+    state: State<'_, AppState>,
+    config: HostConfig,
+) -> Result<HostStatusSnapshot, String> {
+    host_start_inner(&state, config).await
 }
 
 #[tauri::command]
@@ -264,31 +288,35 @@ async fn guest_scan_lan(scan_ms: Option<u64>) -> Result<Vec<LanRoomInfo>, String
         .map_err(|e| e.to_string())
 }
 
+async fn guest_join_direct_inner(
+    state: &AppState,
+    addr_str: String,
+    config: GuestJoinConfig,
+) -> Result<GuestStatusSnapshot, String> {
+    // Validate and parse address BEFORE stopping any active host/guest session.
+    let addr = parse_direct_addr(&addr_str)?;
+    stop_active_sessions(&state.host, &state.guest).await;
+
+    let handle = start_guest_direct_with_keypair(
+        vec![addr],
+        config,
+        state.ui_tx.clone(),
+        state.guest_keypair.clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let snap = handle.snapshot();
+    *state.guest.lock() = Some(handle);
+    Ok(snap)
+}
+
 #[tauri::command]
 async fn guest_join_direct(
     state: State<'_, AppState>,
     addr_str: String,
     config: GuestJoinConfig,
 ) -> Result<GuestStatusSnapshot, String> {
-    stop_active_sessions(&state.host, &state.guest).await;
-
-    let trimmed = addr_str.trim();
-    let addr: SocketAddr = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        sa
-    } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        SocketAddr::new(ip, remoaster_proto::DEFAULT_STREAM_PORT)
-    } else {
-        return Err(format!(
-            "无效的直连地址格式: {trimmed}（示例: 192.168.1.50:47891 或 [240e:...]:47891）"
-        ));
-    };
-
-    let handle = start_guest_direct(vec![addr], config, state.ui_tx.clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    let snap = handle.snapshot();
-    *state.guest.lock() = Some(handle);
-    Ok(snap)
+    guest_join_direct_inner(&state, addr_str, config).await
 }
 
 #[tauri::command]
@@ -297,25 +325,26 @@ async fn guest_prepare_stun(
     host_token: String,
     stun_servers: Vec<String>,
 ) -> Result<StunJoinPrepResult, String> {
-    let (prep, summary) = prepare_guest_stun_join(&host_token, &stun_servers)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (prep, summary) =
+        prepare_guest_stun_join_with_keypair(&host_token, &stun_servers, state.guest_keypair.clone())
+            .await
+            .map_err(|e| e.to_string())?;
     *state.prepared_stun.lock() = Some(prep);
     Ok(summary)
 }
 
-#[tauri::command]
-async fn guest_connect_stun(
-    state: State<'_, AppState>,
+async fn guest_connect_stun_inner(
+    state: &AppState,
     config: GuestJoinConfig,
 ) -> Result<GuestStatusSnapshot, String> {
-    stop_active_sessions(&state.host, &state.guest).await;
-
+    // Ensure a prepared STUN handshake exists BEFORE stopping any active session.
     let prep = state
         .prepared_stun
         .lock()
         .take()
         .ok_or_else(|| "请先粘贴房主 RM1:H: 邀请码生成回执码".to_string())?;
+
+    stop_active_sessions(&state.host, &state.guest).await;
 
     let handle = start_guest_with_prepared(prep, config, state.ui_tx.clone())
         .await
@@ -323,6 +352,14 @@ async fn guest_connect_stun(
     let snap = handle.snapshot();
     *state.guest.lock() = Some(handle);
     Ok(snap)
+}
+
+#[tauri::command]
+async fn guest_connect_stun(
+    state: State<'_, AppState>,
+    config: GuestJoinConfig,
+) -> Result<GuestStatusSnapshot, String> {
+    guest_connect_stun_inner(&state, config).await
 }
 
 #[tauri::command]
@@ -454,4 +491,73 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remoaster_session::CaptureSourceConfig;
+
+    #[tokio::test]
+    async fn invalid_inputs_do_not_stop_active_host_room() {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let state = AppState::new(ui_tx);
+
+        let snap = host_start_inner(
+            &state,
+            HostConfig {
+                port: Some(0),
+                audio: AudioSourceConfig::Disabled,
+                capture: CaptureSourceConfig::HeadlessSynthetic,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(snap.running);
+
+        // Invalid direct address must fail BEFORE stopping the running host room
+        let bad_addr = guest_join_direct_inner(
+            &state,
+            "not-an-ip-address".into(),
+            GuestJoinConfig {
+                headless: true,
+                selected_xinput_index: None,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(bad_addr.is_err());
+        assert!(state.host.lock().as_ref().is_some_and(|h| h.snapshot().running));
+
+        // Missing prepared STUN join must fail BEFORE stopping the running host room
+        let missing_prep = guest_connect_stun_inner(
+            &state,
+            GuestJoinConfig {
+                headless: true,
+                selected_xinput_index: None,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(missing_prep.is_err());
+        assert!(state.host.lock().as_ref().is_some_and(|h| h.snapshot().running));
+
+        // Invalid window host config must fail BEFORE stopping the running host room
+        let bad_host = host_start_inner(
+            &state,
+            HostConfig {
+                port: Some(0),
+                audio: AudioSourceConfig::Disabled,
+                capture: CaptureSourceConfig::Window { hwnd: 0, pid: 0 },
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(bad_host.is_err());
+        assert!(state.host.lock().as_ref().is_some_and(|h| h.snapshot().running));
+
+        stop_active_sessions(&state.host, &state.guest).await;
+        assert!(state.host.lock().is_none());
+    }
 }
