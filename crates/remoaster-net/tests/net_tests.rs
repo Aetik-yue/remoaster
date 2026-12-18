@@ -474,3 +474,107 @@ fn scheduler_resets_burst_with_oversleep_credit_and_evicts_whole_frames() {
         "expected >= 15 slices after oversleep credit, got {burst_count}"
     );
 }
+
+#[tokio::test]
+async fn concurrent_stun_probe_keeps_fast_responses_despite_silent_server() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let s1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let s2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let servers = vec![
+        silent.local_addr().unwrap().to_string(),
+        s1.local_addr().unwrap().to_string(),
+        s2.local_addr().unwrap().to_string(),
+    ];
+
+    let spawn_responder = |sock: tokio::net::UdpSocket| {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_, src) = sock.recv_from(&mut buf).await.unwrap();
+            let mut reply = vec![1, 1, 0, 12];
+            reply.extend_from_slice(&buf[4..20]);
+            reply.extend_from_slice(&[0, 1, 0, 8, 0, 1, 0xa1, 0x12, 203, 0, 113, 55]);
+            sock.send_to(&reply, src).await.unwrap();
+        })
+    };
+    let t1 = spawn_responder(s1);
+    let t2 = spawn_responder(s2);
+
+    let (host, _) = start_host_network("stun-resilience".into(), Some(0), None).unwrap();
+    let started = Instant::now();
+    let (invite, report) = host.create_invite_token(&servers).await.unwrap();
+    let elapsed = started.elapsed();
+
+    tokio::time::timeout(Duration::from_secs(2), t1).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), t2).await.unwrap().unwrap();
+    host.shutdown();
+
+    assert_eq!(report.nat_type, NatType::Cone);
+    assert_eq!(report.mapped_addrs.len(), 1);
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "expected fast early completion once 2 STUN servers answered, took {elapsed:?}"
+    );
+    let tok = ConnectToken::decode(&invite).unwrap();
+    assert!(tok.candidates.iter().any(|c| c.kind == CandidateKind::StunMapped));
+}
+
+#[tokio::test]
+async fn symmetric_host_punches_through_to_cone_guest_via_incoming_probe() {
+    let (host, mut host_rx) = start_host_network("SymHostRoom".into(), Some(0), None).unwrap();
+
+    // Simulate a Symmetric NAT host whose invite token only contains an unreachable STUN port
+    // (127.0.0.1:9), so Guest CANNOT initiate directly to Host's advertised candidate.
+    let (raw_invite, _) = host
+        .create_invite_token(&["127.0.0.1:9".to_string()])
+        .await
+        .unwrap();
+    let mut host_tok = ConnectToken::decode(&raw_invite).unwrap();
+    host_tok.nat_type = NatType::Symmetric;
+    host_tok.candidates = vec![CandidateAddr {
+        kind: CandidateKind::StunMapped,
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+    }];
+    let sym_invite = host_tok.encode().unwrap();
+
+    // Guest prepares answer token (simulating Cone NAT with reachable loopback address)
+    let mut prepared = prepare_stun_join(&sym_invite, &["127.0.0.1:9".to_string()])
+        .await
+        .unwrap();
+    let guest_port = prepared.sock.local_v4_port();
+    let mut ans_tok = ConnectToken::decode(&prepared.answer_token).unwrap();
+    ans_tok.nat_type = NatType::Cone;
+    ans_tok.candidates = vec![CandidateAddr {
+        kind: CandidateKind::StunMapped,
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), guest_port),
+    }];
+    prepared.answer_token = ans_tok.encode().unwrap();
+
+    // Host imports guest answer -> sends PunchProbe from Host's real port to Guest
+    host.accept_guest_answer_token(&prepared.answer_token).unwrap();
+
+    // Guest must learn Host's real source address from incoming PunchProbe and complete handshake!
+    let (guest, _guest_rx) = connect_guest_with_prepared(
+        prepared,
+        "ConeGuest".into(),
+        None,
+        Duration::from_secs(4),
+    )
+    .await
+    .expect("guest should connect by learning Symmetric host real addr from PunchProbe");
+
+    let connected_nick = loop {
+        if let HostNetEvent::PeerConnected { nickname, .. } =
+            tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            break nickname;
+        }
+    };
+    assert_eq!(connected_nick, "ConeGuest");
+
+    guest.disconnect().await;
+    host.shutdown();
+}

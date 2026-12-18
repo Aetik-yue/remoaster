@@ -35,6 +35,7 @@ pub struct StunProbeReport {
     pub nat_type: NatType,
     pub mapped_addrs: Vec<SocketAddr>,
     pub candidates: Vec<CandidateAddr>,
+    pub stun_targets: Vec<SocketAddr>,
 }
 
 /// Guard owning the UDP reader background tasks for a `MuxUdpSocket`.
@@ -162,75 +163,194 @@ impl MuxUdpSocket {
         }
     }
 
-    /// Queries up to 3 STUN servers concurrently on the shared IPv4 socket within `timeout`.
-    /// Never fails if offline: falls back gracefully to LAN/VirtualLAN/IPv6 candidates.
+    /// Sends a single lightweight STUN binding request to keep an existing NAT mapping warm.
+    pub async fn send_stun_keepalive(&self, target: SocketAddr) {
+        let mut tx_id = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut tx_id);
+        let req = build_binding_request(tx_id);
+        let _ = self.v4.send_to(&req, target).await;
+    }
+
+    /// Queries up to 4 STUN servers concurrently on the shared IPv4 socket within `timeout`.
+    /// Never fails if offline: falls back gracefully to LAN/VirtualLAN/IPv6 candidates,
+    /// and never drops already-received responses if another server's DNS/UDP times out.
     pub async fn probe_candidates(
         &self,
         stun_servers: &[String],
         timeout: Duration,
     ) -> StunProbeReport {
+        const MAX_TOKEN_CANDIDATES: usize = 12;
+
         let local_cands = collect_local_candidates(self.v4_port, self.v6_port);
         let local_addrs: Vec<SocketAddr> = local_cands.iter().map(|c| c.addr).collect();
 
-        let servers: Vec<String> = if stun_servers.is_empty() {
+        let mut servers: Vec<String> = Vec::new();
+        let raw_list: Vec<String> = if stun_servers.is_empty() {
             DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect()
         } else {
             stun_servers.to_vec()
         };
+        for s in raw_list {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !servers.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                servers.push(trimmed.to_string());
+                if servers.len() >= 4 {
+                    break;
+                }
+            }
+        }
 
-        let mut probed_targets = Vec::new();
-        let mut waiters = Vec::new();
         let deadline = tokio::time::Instant::now() + timeout;
+        let probed_targets: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel::<Option<(SocketAddr, SocketAddr)>>();
+        let total_tasks = servers.len();
+        let mut probe_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(total_tasks);
 
-        for server in servers.into_iter().take(3) {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        for server in servers {
+            let v4 = Arc::clone(&self.v4);
+            let pending_stun = Arc::clone(&self.pending_stun);
+            let probed = Arc::clone(&probed_targets);
+            let tx_out = res_tx.clone();
+            probe_tasks.push(tokio::spawn(async move {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    let _ = tx_out.send(None);
+                    return;
+                }
+                let Ok(Ok(mut addrs)) =
+                    tokio::time::timeout(rem, tokio::net::lookup_host(&server)).await
+                else {
+                    let _ = tx_out.send(None);
+                    return;
+                };
+                let Some(target) = addrs.find(|a| a.is_ipv4()) else {
+                    let _ = tx_out.send(None);
+                    return;
+                };
+                {
+                    let mut seen = probed.lock();
+                    if seen.contains(&target) {
+                        let _ = tx_out.send(None);
+                        return;
+                    }
+                    seen.push(target);
+                }
+
+                let mut tx_id = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut tx_id);
+                let req = build_binding_request(tx_id);
+                let (otx, mut orx) = oneshot::channel();
+                pending_stun.lock().insert(tx_id, otx);
+                let _ = v4.send_to(&req, target).await;
+
+                // Retry once after 350ms if the first UDP request is lost, while respecting deadline
+                let retry_at = (tokio::time::Instant::now() + Duration::from_millis(350)).min(deadline);
+                let first_wait = tokio::time::timeout_at(retry_at, &mut orx).await;
+                let mapped_opt = match first_wait {
+                    Ok(Ok(mapped)) => Some(mapped),
+                    Ok(Err(_)) => None,
+                    Err(_) => {
+                        let rem2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem2.is_zero() {
+                            None
+                        } else {
+                            let _ = v4.send_to(&req, target).await;
+                            tokio::time::timeout_at(deadline, &mut orx)
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
+                    }
+                };
+
+                pending_stun.lock().remove(&tx_id);
+                let _ = tx_out.send(mapped_opt.map(|m| (target, m)));
+            }));
+        }
+        drop(res_tx);
+
+        // Collect responses concurrently; once >= 2 independent STUN servers respond,
+        // wait at most 250ms extra for remaining fast servers instead of stalling on a dead/slow DNS.
+        let mut raw_mapped_addrs = Vec::new();
+        let mut mapped_addrs = Vec::new();
+        let mut stun_targets = Vec::new();
+        let mut finished = 0usize;
+        let mut wait_deadline = deadline;
+
+        while finished < total_tasks {
+            let rem = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
             }
-            if let Ok(Ok(mut addrs)) = tokio::time::timeout(rem, tokio::net::lookup_host(&server)).await
-                && let Some(target) = addrs.find(|a| a.is_ipv4()) {
-                    if probed_targets.contains(&target) {
-                        continue;
+            match tokio::time::timeout(rem, res_rx.recv()).await {
+                Ok(Some(Some((target, mapped)))) => {
+                    finished += 1;
+                    raw_mapped_addrs.push(mapped);
+                    if !mapped_addrs.contains(&mapped) {
+                        mapped_addrs.push(mapped);
                     }
-                    probed_targets.push(target);
-                    let mut tx_id = [0u8; 12];
-                    rand::thread_rng().fill_bytes(&mut tx_id);
-                    let req = build_binding_request(tx_id);
-                    let (tx, rx) = oneshot::channel();
-                    self.pending_stun.lock().insert(tx_id, tx);
-                    let _ = self.v4.send_to(&req, target).await;
-                    waiters.push((tx_id, rx));
+                    if !stun_targets.contains(&target) {
+                        stun_targets.push(target);
+                    }
+                    if raw_mapped_addrs.len() >= 2 {
+                        let early = tokio::time::Instant::now() + Duration::from_millis(250);
+                        if early < wait_deadline {
+                            wait_deadline = early;
+                        }
+                    }
                 }
+                Ok(Some(None)) => {
+                    finished += 1;
+                }
+                Ok(None) | Err(_) => break,
+            }
         }
 
-        // Preserve every STUN server's independent observation for NAT classification,
-        // then deduplicate mapped addresses when building report/candidate lists.
-        let mut raw_mapped_addrs = Vec::new();
-        let mut mapped_addrs = Vec::new();
-        for (tx_id, rx) in waiters {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                self.pending_stun.lock().remove(&tx_id);
-                continue;
-            }
-            if let Ok(Ok(mapped)) = tokio::time::timeout(rem, rx).await {
+        // Drain any responses that arrived right as the timer elapsed
+        while let Ok(item) = res_rx.try_recv() {
+            if let Some((target, mapped)) = item {
                 raw_mapped_addrs.push(mapped);
                 if !mapped_addrs.contains(&mapped) {
                     mapped_addrs.push(mapped);
                 }
-            } else {
-                self.pending_stun.lock().remove(&tx_id);
+                if !stun_targets.contains(&target) {
+                    stun_targets.push(target);
+                }
             }
+        }
+        for t in probe_tasks {
+            t.abort();
         }
 
         let nat_type = classify_nat(&raw_mapped_addrs, &local_addrs);
-        let mut candidates = local_cands;
+
+        // Guarantee StunMapped and PublicIpv6 candidates always fit within MAX_TOKEN_CANDIDATES (12).
+        let mut stun_cands: Vec<CandidateAddr> = Vec::new();
         for addr in &mapped_addrs {
             let cand = CandidateAddr {
                 kind: CandidateKind::StunMapped,
                 addr: *addr,
             };
-            if !candidates.contains(&cand) {
+            if !stun_cands.contains(&cand) {
+                stun_cands.push(cand);
+            }
+        }
+        stun_cands.truncate(4);
+
+        let local_budget = MAX_TOKEN_CANDIDATES.saturating_sub(stun_cands.len());
+        let mut prioritized_local = local_cands;
+        prioritized_local.sort_by_key(|c| match c.kind {
+            CandidateKind::PublicIpv6 => 0,
+            CandidateKind::Direct => 1,
+            CandidateKind::VirtualLan => 2,
+            CandidateKind::Lan => 3,
+            CandidateKind::StunMapped => 4,
+        });
+        prioritized_local.truncate(local_budget);
+
+        let mut candidates = prioritized_local;
+        for cand in stun_cands {
+            if !candidates.contains(&cand) && candidates.len() < MAX_TOKEN_CANDIDATES {
                 candidates.push(cand);
             }
         }
@@ -239,6 +359,7 @@ impl MuxUdpSocket {
             nat_type,
             mapped_addrs,
             candidates,
+            stun_targets,
         }
     }
 }

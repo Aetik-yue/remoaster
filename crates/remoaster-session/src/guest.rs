@@ -159,7 +159,7 @@ pub async fn start_guest_with_prepared(
         prepared,
         config.nickname.clone(),
         config.pin.clone(),
-        Duration::from_secs(10),
+        Duration::from_secs(25),
     )
     .await?;
     spawn_guest_session(net, net_rx, config, ui_tx)

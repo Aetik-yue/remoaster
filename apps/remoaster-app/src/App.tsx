@@ -398,7 +398,10 @@ export default function App() {
       await invoke("host_accept_answer", { token });
       setAnswerInput("");
       setClipboardTokenHint(null);
-      setBanner({ kind: "info", text: "已导入回执码，正在并发发起 P2P 打洞握手..." });
+      setBanner({
+        kind: "info",
+        text: "已导入回执码，正在持续发起 P2P 打洞（有效窗口 90 秒），请通知好友点击开始连接",
+      });
     } catch (e) {
       setBanner({ kind: "error", text: `导入回执码失败: ${String(e)}` });
     } finally {

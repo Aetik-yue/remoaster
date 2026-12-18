@@ -10,7 +10,8 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
-    "stun.qq.com:3478",
+    "stun.hitv.com:3478",
+    "stun.chat.bilibili.com:3478",
     "stun.cloudflare.com:3478",
 ];
 

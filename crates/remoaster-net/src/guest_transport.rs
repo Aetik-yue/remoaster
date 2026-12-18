@@ -21,6 +21,21 @@ use crate::mux::{
 const GUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(600);
+const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
+const PREP_STUN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
+const PREP_PUNCH_PREWARM_INTERVAL: Duration = Duration::from_secs(2);
+
+struct PrepKeepaliveGuard {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for PrepKeepaliveGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
 
 struct CachedGuestIdentity {
     keypair: PeerKeypair,
@@ -134,6 +149,7 @@ pub struct PreparedStunJoin {
     pub both_symmetric_warning: bool,
     pkt_rx: mpsc::Receiver<(SocketAddr, WirePacket)>,
     reader_guard: MuxReaderGuard,
+    keepalive_guard: PrepKeepaliveGuard,
 }
 
 pub async fn prepare_stun_join(
@@ -164,7 +180,7 @@ pub async fn prepare_stun_join_with_keypair(
         None => PeerKeypair::generate()?,
     };
     let report = sock
-        .probe_candidates(stun_servers, Duration::from_millis(400))
+        .probe_candidates(stun_servers, STUN_PROBE_TIMEOUT)
         .await;
 
     let guest_has_v6 = report
@@ -190,6 +206,60 @@ pub async fn prepare_stun_join_with_keypair(
         candidates: report.candidates,
     };
 
+    // Keep guest's NAT pinhole warm and pre-open outbound routes to host candidates
+    // while waiting for the host to paste RM1:G: and click import.
+    let keepalive_task = {
+        let sock_ka = Arc::clone(&sock);
+        let mut shutdown_rx = sock.subscribe_shutdown();
+        let stun_targets = report.stun_targets;
+        let host_cands: Vec<SocketAddr> = host_token.candidates.iter().map(|c| c.addr).collect();
+        let room_salt = host_token.room_salt;
+        let my_pub = keypair.public;
+        tokio::spawn(async move {
+            let mut stun_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + PREP_STUN_KEEPALIVE_INTERVAL,
+                PREP_STUN_KEEPALIVE_INTERVAL,
+            );
+            let mut punch_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                PREP_PUNCH_PREWARM_INTERVAL,
+            );
+            let mut seq: u32 = 100_000;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = stun_tick.tick() => {
+                        for target in &stun_targets {
+                            sock_ka.send_stun_keepalive(*target).await;
+                        }
+                    }
+                    _ = punch_tick.tick() => {
+                        if !host_cands.is_empty() {
+                            seq = seq.wrapping_add(1);
+                            let mac = compute_punch_mac(&room_salt, &my_pub, seq);
+                            let probe = WirePacket::PunchProbe {
+                                sender_pubkey: my_pub,
+                                probe_seq: seq,
+                                timestamp_us: now_micros(),
+                                auth_mac: mac,
+                            };
+                            if let Ok(bytes) = probe.encode() {
+                                for addr in &host_cands {
+                                    let _ = sock_ka.send_to(*addr, &bytes).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
     Ok(PreparedStunJoin {
         sock,
         keypair,
@@ -199,6 +269,9 @@ pub async fn prepare_stun_join_with_keypair(
         both_symmetric_warning,
         pkt_rx,
         reader_guard,
+        keepalive_guard: PrepKeepaliveGuard {
+            task: Some(keepalive_task),
+        },
     })
 }
 
@@ -264,8 +337,10 @@ pub async fn connect_guest_with_prepared(
         host_token,
         pkt_rx,
         reader_guard,
+        keepalive_guard,
         ..
     } = prepared;
+    drop(keepalive_guard);
     let addrs: Vec<SocketAddr> = host_token.candidates.iter().map(|c| c.addr).collect();
     run_guest_connect(
         sock,
@@ -361,15 +436,43 @@ async fn run_guest_connect(
             }
             Some((src, pkt)) = pkt_rx.recv() => {
                 match pkt {
-                    WirePacket::PunchAck { sender_pubkey, echo_seq, .. } => {
+                    WirePacket::PunchProbe { sender_pubkey, probe_seq, timestamp_us, auth_mac } => {
                         if let Some(ref tok) = host_token
-                            && sender_pubkey == tok.pubkey {
+                            && sender_pubkey == tok.pubkey
+                        {
+                            let expected = compute_punch_mac(&tok.room_salt, &sender_pubkey, probe_seq);
+                            if auth_mac == expected {
                                 if !punched_addrs.contains(&src) {
                                     punched_addrs.push(src);
                                 }
-                                let _ = echo_seq;
+                                let reply_mac = compute_punch_mac(&tok.room_salt, &keypair.public, probe_seq);
+                                let ack = WirePacket::PunchAck {
+                                    sender_pubkey: keypair.public,
+                                    echo_seq: probe_seq,
+                                    echo_ts_us: timestamp_us,
+                                    auth_mac: reply_mac,
+                                };
+                                if let Ok(bytes) = ack.encode() {
+                                    let _ = sock.send_to(src, &bytes).await;
+                                }
+                                // Immediately send Hello to the host's real punched source address
+                                // (crucial when Host is behind Symmetric NAT and Guest is Cone NAT).
                                 let _ = sock.send_to(src, &hello_bytes).await;
                             }
+                        }
+                    }
+                    WirePacket::PunchAck { sender_pubkey, echo_seq, auth_mac, .. } => {
+                        if let Some(ref tok) = host_token
+                            && sender_pubkey == tok.pubkey
+                        {
+                            let expected = compute_punch_mac(&tok.room_salt, &sender_pubkey, echo_seq);
+                            if auth_mac == expected {
+                                if !punched_addrs.contains(&src) {
+                                    punched_addrs.push(src);
+                                }
+                                let _ = sock.send_to(src, &hello_bytes).await;
+                            }
+                        }
                     }
                     WirePacket::AuthRejected { reason, detail } => {
                         return Err(NetError::AuthRejected { reason, detail });

@@ -24,7 +24,10 @@ pub type SessionId = u32;
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
-const PUNCH_WINDOW: Duration = Duration::from_secs(10);
+const PUNCH_WINDOW: Duration = Duration::from_secs(90);
+const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
+const NAT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
+const NAT_KEEPALIVE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 pub enum HostNetEvent {
@@ -90,6 +93,9 @@ enum HostNetCmd {
     PunchPeer {
         token: ConnectToken,
     },
+    SetKeepaliveTargets {
+        targets: Vec<SocketAddr>,
+    },
     DisconnectPeer {
         session_id: SessionId,
         reason: String,
@@ -143,8 +149,13 @@ impl HostNetHandle {
     ) -> Result<(String, StunProbeReport), NetError> {
         let report = self
             .sock
-            .probe_candidates(stun_servers, Duration::from_millis(400))
+            .probe_candidates(stun_servers, STUN_PROBE_TIMEOUT)
             .await;
+        if !report.stun_targets.is_empty() {
+            let _ = self.cmd_tx.send(HostNetCmd::SetKeepaliveTargets {
+                targets: report.stun_targets.clone(),
+            });
+        }
         let token = ConnectToken {
             role: TokenRole::Host,
             nat_type: report.nat_type,
@@ -223,6 +234,9 @@ pub fn start_host_network(
         let mut peers: HashMap<SessionId, ActiveHostPeer> = HashMap::new();
         let mut draining_outbound: Vec<JoinHandle<()>> = Vec::new();
         let mut pending_tokens: HashMap<[u8; 32], (ConnectToken, Instant)> = HashMap::new();
+        let mut keepalive_targets: Vec<SocketAddr> = Vec::new();
+        let mut keepalive_until: Option<Instant> = None;
+        let mut last_keepalive = Instant::now();
         let mut next_session_id: SessionId = 1;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut punch_seq: u32 = 0;
@@ -253,6 +267,11 @@ pub fn start_host_network(
                             let pk = token.pubkey;
                             pending_tokens.insert(pk, (token, Instant::now() + PUNCH_WINDOW));
                         }
+                        HostNetCmd::SetKeepaliveTargets { targets } => {
+                            keepalive_targets = targets;
+                            keepalive_until = Some(Instant::now() + NAT_KEEPALIVE_TTL);
+                            last_keepalive = Instant::now();
+                        }
                         HostNetCmd::DisconnectPeer { session_id, reason } => {
                             if let Some(peer) = peers.remove(&session_id) {
                                 if let Some(h) = peer.outbound_handle {
@@ -274,9 +293,16 @@ pub fn start_host_network(
                     };
                     match pkt {
                         WirePacket::PunchProbe { sender_pubkey, probe_seq, timestamp_us, auth_mac } => {
-                            if pending_tokens.contains_key(&sender_pubkey) {
+                            if let Some((tok, exp)) = pending_tokens.get_mut(&sender_pubkey) {
                                 let expected = compute_punch_mac(&room_salt, &sender_pubkey, probe_seq);
                                 if auth_mac == expected {
+                                    *exp = Instant::now() + PUNCH_WINDOW;
+                                    if !tok.candidates.iter().any(|c| c.addr == src) {
+                                        tok.candidates.push(remoaster_proto::CandidateAddr {
+                                            kind: remoaster_proto::CandidateKind::StunMapped,
+                                            addr: src,
+                                        });
+                                    }
                                     let reply_mac = compute_punch_mac(&room_salt, &keypair.public, probe_seq);
                                     let ack = WirePacket::PunchAck {
                                         sender_pubkey: keypair.public,
@@ -286,6 +312,20 @@ pub fn start_host_network(
                                     };
                                     if let Ok(bytes) = ack.encode() {
                                         let _ = sock.send_to(src, &bytes).await;
+                                    }
+                                }
+                            }
+                        }
+                        WirePacket::PunchAck { sender_pubkey, echo_seq, auth_mac, .. } => {
+                            if let Some((tok, exp)) = pending_tokens.get_mut(&sender_pubkey) {
+                                let expected = compute_punch_mac(&room_salt, &sender_pubkey, echo_seq);
+                                if auth_mac == expected {
+                                    *exp = Instant::now() + PUNCH_WINDOW;
+                                    if !tok.candidates.iter().any(|c| c.addr == src) {
+                                        tok.candidates.push(remoaster_proto::CandidateAddr {
+                                            kind: remoaster_proto::CandidateKind::StunMapped,
+                                            addr: src,
+                                        });
                                     }
                                 }
                             }
@@ -566,6 +606,19 @@ pub fn start_host_network(
 
                 _ = tick.tick() => {
                     let now = Instant::now();
+
+                    // Keep host NAT mapping warm while exchanging tokens / punching
+                    if let Some(until) = keepalive_until {
+                        if now < until && now.duration_since(last_keepalive) >= NAT_KEEPALIVE_INTERVAL {
+                            last_keepalive = now;
+                            for target in &keepalive_targets {
+                                sock.send_stun_keepalive(*target).await;
+                            }
+                        } else if now >= until {
+                            keepalive_until = None;
+                            keepalive_targets.clear();
+                        }
+                    }
 
                     // Send periodic STUN hole punches to pending guest answer tokens
                     pending_tokens.retain(|_, (_, exp)| *exp > now);

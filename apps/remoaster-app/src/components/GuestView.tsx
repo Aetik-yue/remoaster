@@ -389,11 +389,19 @@ export const GuestView: React.FC<GuestViewProps> = ({
                 <span className="chip">本机：{NAT_LABEL[stunPrep.guest_nat_type]}</span>
               </div>
 
-              {stunPrep.both_symmetric_warning && (
+              {stunPrep.both_symmetric_warning ? (
                 <div className="alert-strip warn">
                   <span className="alert-strip-msg">
                     <AlertTriangle size={14} />
-                    双方均为 IPv4 对称型 NAT 且无可用 IPv6，直穿成功率较低；建议换一方开房或启用虚拟局域网。
+                    双方均为 IPv4 对称型 NAT 且无可用 IPv6，纯 STUN 直穿几乎不可达；建议关闭代理软件 TUN 模式，或使用 Tailscale / ZeroTier / EasyTier 虚拟局域网直连。
+                  </span>
+                </div>
+              ) : (stunPrep.host_nat_type === "Symmetric" ||
+                  stunPrep.guest_nat_type === "Symmetric") && (
+                <div className="alert-strip">
+                  <span className="alert-strip-msg">
+                    <AlertTriangle size={14} />
+                    检测到一方为对称型 NAT：请关闭代理软件 TUN/UDP 代理；若连接超时，可让「锥形 NAT」一方开房，或使用虚拟局域网直连。
                   </span>
                 </div>
               )}
