@@ -13,12 +13,13 @@ use remoaster_media::{
 };
 use remoaster_net::{
     GuestNetEvent, GuestNetHandle, PeerKeypair, PreparedStunJoin, connect_guest_direct,
-    connect_guest_direct_with_keypair, connect_guest_with_prepared, prepare_stun_join,
+    connect_guest_direct_with_options, connect_guest_with_prepared, prepare_stun_join,
     prepare_stun_join_with_keypair,
 };
 use remoaster_proto::{
     AppMessage, AssembledFrame, AudioMuteReason, ControlMessage, FrameReassembler, GamepadPacket,
-    GamepadState, KeyEvent, KeyboardPacket, MouseEventKind, MousePacket, NetPathKind, SeatId,
+    GamepadState, KeyEvent, KeyboardPacket, MouseEventKind, MousePacket, NetPathKind,
+    PeerTelemetry, SeatId,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -139,12 +140,26 @@ pub async fn start_guest_direct_with_keypair(
     ui_tx: mpsc::UnboundedSender<SessionEvent>,
     keypair: PeerKeypair,
 ) -> Result<GuestSessionHandle, SessionError> {
-    let (net, net_rx) = connect_guest_direct_with_keypair(
+    start_guest_direct_with_options(target_addrs, config, ui_tx, keypair, None, None, Duration::from_secs(5)).await
+}
+
+pub async fn start_guest_direct_with_options(
+    target_addrs: Vec<std::net::SocketAddr>,
+    config: GuestJoinConfig,
+    ui_tx: mpsc::UnboundedSender<SessionEvent>,
+    keypair: PeerKeypair,
+    expected_host_pubkey: Option<[u8; 32]>,
+    path_kind_override: Option<NetPathKind>,
+    timeout: Duration,
+) -> Result<GuestSessionHandle, SessionError> {
+    let (net, net_rx) = connect_guest_direct_with_options(
         target_addrs,
         config.nickname.clone(),
         config.pin.clone(),
-        Duration::from_secs(5),
+        timeout,
         keypair,
+        expected_host_pubkey,
+        path_kind_override,
     )
     .await?;
     spawn_guest_session(net, net_rx, config, ui_tx)
@@ -297,10 +312,15 @@ fn spawn_guest_session(
 
     tokio::spawn(async move {
         let _timer_guard = HighResTimerGuard::activate_1ms();
-        let mut reassembler = FrameReassembler::new(6);
+        let mut reassembler = FrameReassembler::new(8);
         let mut last_pli = Instant::now() - Duration::from_secs(1);
         let mut awaiting_keyframe = true;
         let mut last_submitted_frame_id: Option<u32> = None;
+        let mut last_audio_seq: Option<u32> = None;
+        let mut win_received_slices: u32 = 0;
+        let mut win_dropped_slices: u32 = 0;
+        let mut win_fec_recovered: u32 = 0;
+        let mut last_telemetry_sent = Instant::now() - Duration::from_millis(500);
         let mut xinput_idx = config.selected_xinput_index;
         let mut kbm_gamepad_on = config.keyboard_gamepad_enabled;
         let mut mapper = KeyboardGamepadMapper::new(config.keymap.clone());
@@ -392,16 +412,55 @@ fn spawn_guest_session(
                             st.path_kind = Some(path_kind);
                             let snap = st.clone();
                             drop(st);
+                            if path_kind == NetPathKind::Relay {
+                                net.send(AppMessage::TelemetryReport(PeerTelemetry {
+                                    rtt_ms: 0.0,
+                                    jitter_ms: 0.0,
+                                    loss_pct: 0.0,
+                                    decode_ms: 0.0,
+                                    encode_ms: 0.0,
+                                    fps: 0.0,
+                                    kbps: 0,
+                                    path_kind,
+                                }));
+                            }
                             let _ = ui_tx.send(SessionEvent::GuestUpdated(snap));
                         }
                         GuestNetEvent::Stats { rtt_ms, jitter_ms, loss_pct, path_kind } => {
                             let mut st = latest_bg.lock();
                             st.rtt_ms = rtt_ms;
                             st.jitter_ms = jitter_ms;
-                            st.loss_pct = loss_pct;
+                            let total_video = win_received_slices
+                                .saturating_add(win_dropped_slices)
+                                .saturating_add(win_fec_recovered);
+                            let video_loss_pct = if total_video >= 8 {
+                                ((win_dropped_slices.saturating_add(win_fec_recovered) as f32)
+                                    / (total_video as f32))
+                                    * 100.0
+                            } else {
+                                0.0
+                            }
+                            .clamp(0.0, 100.0);
+                            st.loss_pct = loss_pct.max(video_loss_pct);
                             st.path_kind = Some(path_kind);
                             let snap = st.clone();
                             drop(st);
+                            if last_telemetry_sent.elapsed() >= Duration::from_millis(450) {
+                                last_telemetry_sent = Instant::now();
+                                win_received_slices = 0;
+                                win_dropped_slices = 0;
+                                win_fec_recovered = 0;
+                                net.send(AppMessage::TelemetryReport(PeerTelemetry {
+                                    rtt_ms: snap.rtt_ms,
+                                    jitter_ms: snap.jitter_ms,
+                                    loss_pct: snap.loss_pct,
+                                    decode_ms: snap.decode_ms,
+                                    encode_ms: 0.0,
+                                    fps: snap.fps,
+                                    kbps: 0,
+                                    path_kind,
+                                }));
+                            }
                             if let Some(ref p) = player_opt {
                                 p.lock().update_hud(build_hud_stats(&snap));
                             }
@@ -410,7 +469,10 @@ fn spawn_guest_session(
                         GuestNetEvent::Message(msg) => {
                             match msg {
                                 AppMessage::VideoSlice(slice) => {
+                                    win_received_slices = win_received_slices.saturating_add(1);
                                     let out = reassembler.push_slice(slice);
+                                    win_dropped_slices = win_dropped_slices.saturating_add(out.dropped_slices);
+                                    win_fec_recovered = win_fec_recovered.saturating_add(out.fec_recovered_slices);
                                     handle_reassembled(
                                         out,
                                         &frames_bg,
@@ -423,6 +485,8 @@ fn spawn_guest_session(
                                 }
                                 AppMessage::VideoFec(fec) => {
                                     let out = reassembler.push_fec(fec);
+                                    win_dropped_slices = win_dropped_slices.saturating_add(out.dropped_slices);
+                                    win_fec_recovered = win_fec_recovered.saturating_add(out.fec_recovered_slices);
                                     handle_reassembled(
                                         out,
                                         &frames_bg,
@@ -436,6 +500,22 @@ fn spawn_guest_session(
                                 AppMessage::AudioFrame(af) => {
                                     audio_bg.fetch_add(1, Ordering::Relaxed);
                                     if let Some(ref ap) = audio_player {
+                                        if let Some(prev_seq) = last_audio_seq {
+                                            let gap = af.seq.wrapping_sub(prev_seq);
+                                            if gap == 2 {
+                                                if let Some(ref piggy) = af.prev_opus_payload {
+                                                    ap.push_opus_packet(piggy);
+                                                } else {
+                                                    ap.push_plc_10ms();
+                                                }
+                                            } else if (3..=4).contains(&gap) {
+                                                let plc_frames = (gap - 1).min(2);
+                                                for _ in 0..plc_frames {
+                                                    ap.push_plc_10ms();
+                                                }
+                                            }
+                                        }
+                                        last_audio_seq = Some(af.seq);
                                         ap.push_opus_packet(&af.opus_payload);
                                     }
                                 }
@@ -704,6 +784,7 @@ fn build_hud_stats(st: &GuestStatusSnapshot) -> HudStats {
         Some(NetPathKind::DirectIpv6) => "IPv6 直连",
         Some(NetPathKind::DirectIpv4) => "IPv4 直连",
         Some(NetPathKind::StunPunched) => "STUN P2P",
+        Some(NetPathKind::Relay) => "备用加速通道",
         None => "连接中",
     };
     HudStats {

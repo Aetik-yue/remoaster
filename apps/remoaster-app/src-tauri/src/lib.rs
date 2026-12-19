@@ -1,10 +1,17 @@
+mod relay;
 mod updater;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use relay::{
+    ConnectProgressEvent, RelayConfig, RelayProcessGuard, RelayStatusSnapshot,
+    DEFAULT_PUBLIC_RELAY_PEERS, effective_peers, load_relay_config, resolve_easytier_exe,
+    save_relay_config, start_guest_relay, start_host_relay,
+};
 use updater::{
     RELEASES_PAGE_URL, UpdateCheckResult, check_for_updates_blocking, current_app_version,
     download_installer_blocking,
@@ -16,13 +23,14 @@ use remoaster_media::{
     EncoderInfo, MonitorInfo, ProcessInfo, WindowInfo, enumerate_capturable_windows,
     enumerate_monitors, enumerate_running_processes, probe_host_encoder,
 };
-use remoaster_net::{DEFAULT_STUN_SERVERS, PeerKeypair, PreparedStunJoin};
-use remoaster_proto::SeatId;
+use remoaster_net::{DEFAULT_STUN_SERVERS, NetError, PeerKeypair, PreparedStunJoin};
+use remoaster_proto::{CandidateKind, ConnectToken, NetPathKind, SeatId, TokenRole};
 use remoaster_session::{
     AudioSourceConfig, GuestJoinConfig, GuestSessionHandle, GuestStatusSnapshot, HostConfig,
-    HostSessionHandle, HostStatusSnapshot, LanRoomInfo, SessionEvent, StunJoinPrepResult,
-    discover_lan_rooms, prepare_guest_stun_join_with_keypair, start_guest_direct_with_keypair,
-    start_guest_with_prepared, start_host_session, validate_host_config,
+    HostSessionHandle, HostStatusSnapshot, LanRoomInfo, SessionError, SessionEvent,
+    StunJoinPrepResult, discover_lan_rooms, prepare_guest_stun_join_with_keypair,
+    start_guest_direct_with_keypair, start_guest_direct_with_options, start_guest_with_prepared,
+    start_host_session, validate_host_config,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -43,6 +51,10 @@ pub struct EnvironmentDiagnostics {
 pub struct AppState {
     host: Arc<Mutex<Option<HostSessionHandle>>>,
     guest: Arc<Mutex<Option<GuestSessionHandle>>>,
+    relay_host: Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_guest: Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_host_message: Arc<Mutex<String>>,
+    relay_config: Arc<Mutex<RelayConfig>>,
     prepared_stun: Arc<Mutex<Option<PreparedStunJoin>>>,
     cached_encoder: Arc<Mutex<Option<Result<EncoderInfo, String>>>>,
     guest_keypair: PeerKeypair,
@@ -55,12 +67,75 @@ impl AppState {
         Self {
             host: Arc::new(Mutex::new(None)),
             guest: Arc::new(Mutex::new(None)),
+            relay_host: Arc::new(Mutex::new(None)),
+            relay_guest: Arc::new(Mutex::new(None)),
+            relay_host_message: Arc::new(Mutex::new("未启用".into())),
+            relay_config: Arc::new(Mutex::new(RelayConfig::default())),
             prepared_stun: Arc::new(Mutex::new(None)),
             cached_encoder: Arc::new(Mutex::new(None)),
             guest_keypair,
             ui_tx,
         }
     }
+}
+
+fn build_relay_status(
+    app: Option<&AppHandle>,
+    relay_host: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_guest: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_host_message: &Arc<Mutex<String>>,
+    relay_config: &Arc<Mutex<RelayConfig>>,
+) -> RelayStatusSnapshot {
+    let available = resolve_easytier_exe(app).is_some();
+    let cfg = relay_config.lock().clone();
+    let host_active = relay_host
+        .lock()
+        .as_mut()
+        .is_some_and(RelayProcessGuard::is_running);
+    let guest_active = relay_guest
+        .lock()
+        .as_mut()
+        .is_some_and(RelayProcessGuard::is_running);
+    let host_message = relay_host_message.lock().clone();
+    let active_peer_count = effective_peers(&cfg).len();
+    RelayStatusSnapshot {
+        available,
+        enabled: cfg.enabled,
+        host_active,
+        host_message,
+        guest_active,
+        default_peers: DEFAULT_PUBLIC_RELAY_PEERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        custom_peers: cfg.custom_peers,
+        active_peer_count,
+    }
+}
+
+fn emit_relay_status(app: &AppHandle, state: &AppState) {
+    let snap = build_relay_status(
+        Some(app),
+        &state.relay_host,
+        &state.relay_guest,
+        &state.relay_host_message,
+        &state.relay_config,
+    );
+    let _ = app.emit("relay-status", &snap);
+}
+
+fn stop_relay_guards(
+    relay_host: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_guest: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_host_message: &Arc<Mutex<String>>,
+) {
+    if let Some(mut g) = relay_host.lock().take() {
+        g.stop();
+    }
+    if let Some(mut g) = relay_guest.lock().take() {
+        g.stop();
+    }
+    *relay_host_message.lock() = "未启用".into();
 }
 
 fn parse_direct_addr(addr_str: &str) -> Result<SocketAddr, String> {
@@ -131,18 +206,16 @@ async fn get_environment_diagnostics(
     .map_err(|e| e.to_string())
 }
 
-async fn stop_active_sessions(
-    host_slot: &Arc<Mutex<Option<HostSessionHandle>>>,
-    guest_slot: &Arc<Mutex<Option<GuestSessionHandle>>>,
-) {
-    let prev_host = host_slot.lock().take();
+async fn stop_active_sessions(state: &AppState) {
+    let prev_host = state.host.lock().take();
     if let Some(h) = prev_host {
         h.stop().await;
     }
-    let prev_guest = guest_slot.lock().take();
+    let prev_guest = state.guest.lock().take();
     if let Some(g) = prev_guest {
         g.disconnect().await;
     }
+    stop_relay_guards(&state.relay_host, &state.relay_guest, &state.relay_host_message);
 }
 
 async fn host_start_inner(
@@ -150,7 +223,7 @@ async fn host_start_inner(
     config: HostConfig,
 ) -> Result<HostStatusSnapshot, String> {
     validate_host_config(&config).map_err(|e| e.to_string())?;
-    stop_active_sessions(&state.host, &state.guest).await;
+    stop_active_sessions(state).await;
 
     let handle = start_host_session(config, state.ui_tx.clone()).map_err(|e| e.to_string())?;
     let snap = handle.snapshot();
@@ -160,18 +233,92 @@ async fn host_start_inner(
 
 #[tauri::command]
 async fn host_start(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: HostConfig,
 ) -> Result<HostStatusSnapshot, String> {
-    host_start_inner(&state, config).await
+    let snap = host_start_inner(&state, config).await?;
+
+    // Automatically generate the shareable room code and start the driverless backup channel
+    // so ordinary users don't have to click extra buttons or configure port forwarding.
+    if let Some(handle) = state.host.lock().clone() {
+        let room_salt = handle.room_salt();
+        let host_pubkey = handle.host_pubkey();
+        let relay_cfg = state.relay_config.lock().clone();
+        let relay_host = Arc::clone(&state.relay_host);
+        let relay_guest = Arc::clone(&state.relay_guest);
+        let relay_host_message = Arc::clone(&state.relay_host_message);
+        let relay_config = Arc::clone(&state.relay_config);
+        let host_slot = Arc::clone(&state.host);
+        let app_bg = app.clone();
+
+        if relay_cfg.enabled {
+            *relay_host_message.lock() = "正在开启备用通道…".into();
+        } else {
+            *relay_host_message.lock() = "已在设置中关闭".into();
+        }
+        emit_relay_status(&app, &state);
+
+        tauri::async_runtime::spawn(async move {
+            let _ = handle.create_invite_token().await;
+            if !relay_cfg.enabled {
+                return;
+            }
+            let app_for_spawn = app_bg.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                start_host_relay(Some(&app_for_spawn), &room_salt, &host_pubkey, &relay_cfg)
+            })
+            .await;
+
+            // Ensure the host room wasn't stopped while the relay process was starting
+            let still_running = host_slot
+                .lock()
+                .as_ref()
+                .is_some_and(|cur| cur.room_salt() == room_salt);
+            if !still_running {
+                if let Ok(Ok(mut guard)) = res {
+                    guard.stop();
+                }
+                return;
+            }
+
+            match res {
+                Ok(Ok(guard)) => {
+                    *relay_host.lock() = Some(guard);
+                    *relay_host_message.lock() = "备用通道已就绪（热点/跨省可用）".into();
+                }
+                Ok(Err(err)) => {
+                    *relay_host_message.lock() = format!("备用通道未启动：{err}");
+                }
+                Err(err) => {
+                    *relay_host_message.lock() = format!("备用通道启动异常：{err}");
+                }
+            }
+            let st = build_relay_status(
+                Some(&app_bg),
+                &relay_host,
+                &relay_guest,
+                &relay_host_message,
+                &relay_config,
+            );
+            let _ = app_bg.emit("relay-status", &st);
+        });
+    }
+
+    Ok(snap)
 }
 
 #[tauri::command]
-async fn host_stop(state: State<'_, AppState>) -> Result<(), String> {
+async fn host_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let prev = state.host.lock().take();
     if let Some(h) = prev {
         h.stop().await;
     }
+    if let Some(mut g) = state.relay_host.lock().take() {
+        g.stop();
+    }
+    *state.relay_host_message.lock() = "未启用".into();
+    emit_relay_status(&app, &state);
     Ok(())
 }
 
@@ -301,7 +448,7 @@ async fn guest_join_direct_inner(
 ) -> Result<GuestStatusSnapshot, String> {
     // Validate and parse address BEFORE stopping any active host/guest session.
     let addr = parse_direct_addr(&addr_str)?;
-    stop_active_sessions(&state.host, &state.guest).await;
+    stop_active_sessions(state).await;
 
     let handle = start_guest_direct_with_keypair(
         vec![addr],
@@ -323,6 +470,217 @@ async fn guest_join_direct(
     config: GuestJoinConfig,
 ) -> Result<GuestStatusSnapshot, String> {
     guest_join_direct_inner(&state, addr_str, config).await
+}
+
+fn friendly_connect_error(err: &SessionError) -> String {
+    match err {
+        SessionError::Net(NetError::AuthRejected { reason, detail }) => match reason {
+            remoaster_proto::RejectReason::PinRequired => "房主设置了房间密码，请输入 4 位密码后再加入".into(),
+            remoaster_proto::RejectReason::InvalidPin => "房间密码不正确，请核对 4 位密码".into(),
+            remoaster_proto::RejectReason::RoomFull => "房间已满（最多支持 3 位好友同时加入）".into(),
+            remoaster_proto::RejectReason::VersionMismatch => format!("双方软件版本不一致，请更新到同一版本（{detail}）"),
+            remoaster_proto::RejectReason::BadPubkey => "房间校验未通过，请让房主重新复制最新房间口令".into(),
+        },
+        SessionError::Net(NetError::PubkeyMismatch) => "房间口令校验不匹配，请让房主重新复制最新房间口令".into(),
+        SessionError::Net(NetError::Timeout) => {
+            "连接超时：请确认房主房间仍处于开启状态且已启用备用通道，然后重试".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// One-click smart join: tries fast LAN/IPv6/direct candidates first, then seamlessly starts
+/// the bundled driverless EasyTier relay fallback if direct reachability fails (e.g. hotspot / NAT4).
+#[tauri::command]
+async fn guest_join_smart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_token: String,
+    config: GuestJoinConfig,
+) -> Result<GuestStatusSnapshot, String> {
+    let tok = ConnectToken::decode(&host_token)
+        .map_err(|e| format!("房间口令格式无效，请确认完整粘贴 RM1:H: 口令（{e}）"))?;
+    if tok.role != TokenRole::Host {
+        return Err("请粘贴房主发来的 RM1:H: 房间口令".into());
+    }
+
+    let relay_cfg = state.relay_config.lock().clone();
+    let has_relay_bin = resolve_easytier_exe(Some(&app)).is_some();
+
+    let mut direct_cands: Vec<(u8, SocketAddr)> = tok
+        .candidates
+        .iter()
+        .filter_map(|c| {
+            let prio = match c.kind {
+                CandidateKind::Lan => Some(0),
+                CandidateKind::VirtualLan => Some(1),
+                CandidateKind::PublicIpv6 => Some(2),
+                CandidateKind::Direct => Some(3),
+                CandidateKind::StunMapped => None,
+            }?;
+            Some((prio, c.addr))
+        })
+        .collect();
+    direct_cands.sort_by_key(|(p, _)| *p);
+    let direct_addrs: Vec<SocketAddr> = direct_cands.into_iter().map(|(_, a)| a).collect();
+
+    if direct_addrs.is_empty() && (!relay_cfg.enabled || !has_relay_bin) {
+        return Err("当前房间口令不包含直连地址，且备用加速通道未启用或缺失组件".into());
+    }
+
+    // Validate before tearing down any active session.
+    stop_active_sessions(&state).await;
+    emit_relay_status(&app, &state);
+
+    // Fast direct path (LAN / VirtualLAN / Public IPv6 / Direct IPv4)
+    if !direct_addrs.is_empty() {
+        let _ = app.emit(
+            "connect-progress",
+            &ConnectProgressEvent {
+                stage: "direct".into(),
+                message: "正在尝试快速直连…".into(),
+            },
+        );
+        match start_guest_direct_with_options(
+            direct_addrs,
+            config.clone(),
+            state.ui_tx.clone(),
+            state.guest_keypair.clone(),
+            Some(tok.pubkey),
+            None,
+            Duration::from_millis(2000),
+        )
+        .await
+        {
+            Ok(handle) => {
+                let snap = handle.snapshot();
+                *state.guest.lock() = Some(handle);
+                let _ = app.emit(
+                    "connect-progress",
+                    &ConnectProgressEvent {
+                        stage: "connected".into(),
+                        message: "已直连成功".into(),
+                    },
+                );
+                return Ok(snap);
+            }
+            Err(err @ SessionError::Net(NetError::AuthRejected { .. }))
+            | Err(err @ SessionError::Net(NetError::PubkeyMismatch)) => {
+                return Err(friendly_connect_error(&err));
+            }
+            Err(_) => {
+                // Fall through to bundled driverless EasyTier relay
+            }
+        }
+    }
+
+    if !relay_cfg.enabled {
+        return Err("直连未通（可能处于手机热点或严格网络下）。请在「设置」中开启「备用加速通道」后重试，或折叠展开高级选项使用纯直连回执码。".into());
+    }
+    if !has_relay_bin {
+        return Err("直连未通，且未检测到内置备用通道组件 (easytier-core.exe)。".into());
+    }
+
+    let _ = app.emit(
+        "connect-progress",
+        &ConnectProgressEvent {
+            stage: "relay".into(),
+            message: "直连受限，正在自动开启备用加速通道…".into(),
+        },
+    );
+
+    let app_for_relay = app.clone();
+    let tok_for_relay = tok.clone();
+    let guest_pk = state.guest_keypair.public;
+    let guard = tokio::task::spawn_blocking(move || {
+        start_guest_relay(Some(&app_for_relay), &tok_for_relay, &guest_pk, &relay_cfg)
+    })
+    .await
+    .map_err(|e| format!("启动备用通道线程失败: {e}"))??;
+
+    let fwd_addr = guard
+        .local_forward_addr
+        .ok_or_else(|| "备用通道未能分配本地转发地址".to_string())?;
+    *state.relay_guest.lock() = Some(guard);
+    emit_relay_status(&app, &state);
+
+    match start_guest_direct_with_options(
+        vec![fwd_addr],
+        config,
+        state.ui_tx.clone(),
+        state.guest_keypair.clone(),
+        Some(tok.pubkey),
+        Some(NetPathKind::Relay),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(handle) => {
+            let snap = handle.snapshot();
+            *state.guest.lock() = Some(handle);
+            let _ = app.emit(
+                "connect-progress",
+                &ConnectProgressEvent {
+                    stage: "connected".into(),
+                    message: "已通过备用加速通道连接（自动省流模式）".into(),
+                },
+            );
+            Ok(snap)
+        }
+        Err(err) => {
+            if let Some(mut g) = state.relay_guest.lock().take() {
+                g.stop();
+            }
+            emit_relay_status(&app, &state);
+            Err(friendly_connect_error(&err))
+        }
+    }
+}
+
+#[tauri::command]
+fn get_relay_status(app: AppHandle, state: State<'_, AppState>) -> RelayStatusSnapshot {
+    build_relay_status(
+        Some(&app),
+        &state.relay_host,
+        &state.relay_guest,
+        &state.relay_host_message,
+        &state.relay_config,
+    )
+}
+
+#[tauri::command]
+fn save_relay_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    custom_peers: Vec<String>,
+) -> Result<RelayStatusSnapshot, String> {
+    let saved = save_relay_config(
+        &app,
+        RelayConfig {
+            enabled,
+            custom_peers,
+        },
+    )?;
+    *state.relay_config.lock() = saved;
+    let snap = build_relay_status(
+        Some(&app),
+        &state.relay_host,
+        &state.relay_guest,
+        &state.relay_host_message,
+        &state.relay_config,
+    );
+    let _ = app.emit("relay-status", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn open_easytier_repo() -> Result<(), String> {
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", "https://github.com/EasyTier/EasyTier"])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -350,7 +708,7 @@ async fn guest_connect_stun_inner(
         .take()
         .ok_or_else(|| "请先粘贴房主 RM1:H: 邀请码生成回执码".to_string())?;
 
-    stop_active_sessions(&state.host, &state.guest).await;
+    stop_active_sessions(&state).await;
 
     let handle = start_guest_with_prepared(prep, config, state.ui_tx.clone())
         .await
@@ -369,11 +727,15 @@ async fn guest_connect_stun(
 }
 
 #[tauri::command]
-async fn guest_disconnect(state: State<'_, AppState>) -> Result<(), String> {
+async fn guest_disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let prev = state.guest.lock().take();
     if let Some(g) = prev {
         g.disconnect().await;
     }
+    if let Some(mut rg) = state.relay_guest.lock().take() {
+        rg.stop();
+    }
+    emit_relay_status(&app, &state);
     Ok(())
 }
 
@@ -473,7 +835,7 @@ async fn download_and_install_update(
     .map_err(|e| format!("下载更新任务异常: {e}"))??;
 
     // Release active streaming/network resources cleanly before launching installer.
-    stop_active_sessions(&state.host, &state.guest).await;
+    stop_active_sessions(&state).await;
 
     std::process::Command::new(&installer_path)
         .spawn()
@@ -512,13 +874,37 @@ pub fn run() {
     let state = AppState::new(ui_tx);
     let host_exit = Arc::clone(&state.host);
     let guest_exit = Arc::clone(&state.guest);
+    let relay_host_exit = Arc::clone(&state.relay_host);
+    let relay_guest_exit = Arc::clone(&state.relay_guest);
+    let relay_host_msg_exit = Arc::clone(&state.relay_host_message);
+    let relay_config_setup = Arc::clone(&state.relay_config);
+    let relay_host_events = Arc::clone(&state.relay_host);
+    let relay_guest_events = Arc::clone(&state.relay_guest);
+    let relay_msg_events = Arc::clone(&state.relay_host_message);
+    let relay_cfg_events = Arc::clone(&state.relay_config);
 
     let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            let loaded_relay_cfg = load_relay_config(app.handle());
+            *relay_config_setup.lock() = loaded_relay_cfg;
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(ev) = ui_rx.recv().await {
+                    if let SessionEvent::GuestUpdated(ref snap) = ev
+                        && !snap.connected
+                        && let Some(mut g) = relay_guest_events.lock().take()
+                    {
+                        g.stop();
+                        let status = build_relay_status(
+                            Some(&app_handle),
+                            &relay_host_events,
+                            &relay_guest_events,
+                            &relay_msg_events,
+                            &relay_cfg_events,
+                        );
+                        let _ = app_handle.emit("relay-status", &status);
+                    }
                     let _ = app_handle.emit("session-event", &ev);
                 }
             });
@@ -539,12 +925,16 @@ pub fn run() {
             host_switch_audio,
             guest_scan_lan,
             guest_join_direct,
+            guest_join_smart,
             guest_prepare_stun,
             guest_connect_stun,
             guest_disconnect,
             guest_set_keyboard_gamepad,
             guest_set_xinput_index,
             guest_set_pointer_lock,
+            get_relay_status,
+            save_relay_settings,
+            open_easytier_repo,
             load_saved_keymap,
             save_keymap,
             open_vigem_releases,
@@ -570,6 +960,7 @@ pub fn run() {
                     }
                 });
             }
+            stop_relay_guards(&relay_host_exit, &relay_guest_exit, &relay_host_msg_exit);
         }
     });
 }
@@ -638,7 +1029,7 @@ mod tests {
         assert!(bad_host.is_err());
         assert!(state.host.lock().as_ref().is_some_and(|h| h.snapshot().running));
 
-        stop_active_sessions(&state.host, &state.guest).await;
+        stop_active_sessions(&state).await;
         assert!(state.host.lock().is_none());
     }
 }

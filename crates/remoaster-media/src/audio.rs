@@ -488,6 +488,24 @@ impl AudioPlayer {
         }
     }
 
+    /// Synthesizes 10 ms of Opus packet-loss concealment audio when >1 frame was dropped.
+    pub fn push_plc_10ms(&self) {
+        let decoded = {
+            let mut dec = self.decoder.lock();
+            dec.decode_plc_10ms()
+        };
+        if let Ok(samples) = decoded {
+            let mut ring = self.ring.lock();
+            ring.extend(samples);
+            let max_floats = AUDIO_FRAME_FLOATS * 4;
+            let target_floats = (AUDIO_FRAME_FLOATS * 3) / 2;
+            if ring.len() > max_floats {
+                let drop_count = ring.len() - target_floats;
+                ring.drain(..drop_count);
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {

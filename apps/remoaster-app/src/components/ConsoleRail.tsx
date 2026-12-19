@@ -177,7 +177,7 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
           </div>
         ) : (
           <div className="sidebar-footnote">
-            P2P 零服务端 · v{appVersion || "0.1.5"}
+            智能直连 · 免驱动加速 · v{appVersion || "0.1.6"}
           </div>
         )}
       </div>

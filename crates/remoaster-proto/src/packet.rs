@@ -91,6 +91,7 @@ pub enum NetPathKind {
     DirectIpv6,
     DirectIpv4,
     StunPunched,
+    Relay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

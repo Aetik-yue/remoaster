@@ -181,4 +181,39 @@ fn lan_beacon_roundtrip() {
 #[test]
 fn path_kind_enum_sanity() {
     let _ = NetPathKind::StunPunched;
+    let _ = NetPathKind::Relay;
+}
+
+#[test]
+fn reassembler_handles_frame_id_wraparound_and_reports_fec_recovery() {
+    let payload: Vec<u8> = (0..2200).map(|i| (i % 199) as u8).collect();
+    let (slices, fecs) = slice_video_frame(u32::MAX, VideoCodec::H264, false, 100, &payload, 600, 4);
+    assert_eq!(slices.len(), 4);
+    assert_eq!(fecs.len(), 1);
+
+    let mut reassembler = FrameReassembler::new(4);
+    // Complete frame u32::MAX using FEC after dropping slice 1
+    for s in &slices {
+        if s.slice_index == 1 {
+            continue;
+        }
+        assert!(reassembler.push_slice(s.clone()).completed.is_none());
+    }
+    let out = reassembler.push_fec(fecs[0].clone());
+    assert_eq!(out.fec_recovered_slices, 1);
+    assert_eq!(out.completed.unwrap().frame_id, u32::MAX);
+
+    // Next wrapped frame_id = 1 must be accepted (not rejected as <= u32::MAX)
+    let (next_slices, _) = slice_video_frame(1, VideoCodec::H264, false, 200, &[9u8; 300], 600, 0);
+    let out_next = reassembler.push_slice(next_slices[0].clone());
+    assert_eq!(out_next.completed.unwrap().frame_id, 1);
+
+    // Incomplete old frame reports missing slice count when evicted by newer frame
+    let (s2, _) = slice_video_frame(2, VideoCodec::H264, false, 300, &[3u8; 1500], 600, 0);
+    assert_eq!(s2.len(), 3);
+    assert!(reassembler.push_slice(s2[0].clone()).completed.is_none());
+    let (s3, _) = slice_video_frame(3, VideoCodec::H264, false, 400, &[4u8; 200], 600, 0);
+    let evicted = reassembler.push_slice(s3[0].clone());
+    assert!(evicted.dropped_incomplete);
+    assert_eq!(evicted.dropped_slices, 2);
 }

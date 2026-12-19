@@ -43,9 +43,16 @@ impl AimdController {
             return None;
         }
         if rtt_ms > 0.0 {
-            self.baseline_rtt_ms = Some(
-                self.baseline_rtt_ms.unwrap().min(rtt_ms) * 0.9 + self.baseline_rtt_ms.unwrap() * 0.1,
-            );
+            let base = self.baseline_rtt_ms.unwrap();
+            let updated_base = if rtt_ms <= base {
+                base * 0.85 + rtt_ms * 0.15
+            } else if loss_pct < 0.5 {
+                // Allow baseline RTT to gently follow legitimate cross-province route changes
+                base * 0.992 + rtt_ms * 0.008
+            } else {
+                base
+            };
+            self.baseline_rtt_ms = Some(updated_base);
         }
 
         let rtt_inflated = self

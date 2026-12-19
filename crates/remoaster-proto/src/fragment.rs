@@ -15,6 +15,17 @@ pub struct AssembledFrame {
 pub struct ReassembleOutput {
     pub completed: Option<AssembledFrame>,
     pub dropped_incomplete: bool,
+    pub dropped_slices: u32,
+    pub fec_recovered_slices: u32,
+}
+
+fn is_frame_id_older_or_eq(frame_id: u32, reference: u32) -> bool {
+    let diff = reference.wrapping_sub(frame_id);
+    diff < (u32::MAX / 2)
+}
+
+fn is_frame_id_older(frame_id: u32, reference: u32) -> bool {
+    frame_id != reference && is_frame_id_older_or_eq(frame_id, reference)
 }
 
 /// Splits an encoded video Access Unit into MTU-safe `VideoSlicePacket`s and optional
@@ -140,7 +151,8 @@ impl PartialFrame {
         }
     }
 
-    fn try_recover_fec(&mut self) {
+    fn try_recover_fec(&mut self) -> u32 {
+        let mut recovered_count = 0u32;
         for fec in &self.fec_groups {
             let start = fec.group_start as usize;
             let len = fec.group_len as usize;
@@ -172,8 +184,14 @@ impl PartialFrame {
                     recovered.truncate(target_len);
                     self.slices[start + miss_off] = Some(recovered);
                     self.received_count += 1;
+                    recovered_count += 1;
                 }
         }
+        recovered_count
+    }
+
+    fn missing_slice_count(&self) -> u32 {
+        self.total_slices.saturating_sub(self.received_count) as u32
     }
 
     fn is_complete(&self) -> bool {
@@ -229,13 +247,17 @@ impl FrameReassembler {
             return ReassembleOutput {
                 completed: None,
                 dropped_incomplete: false,
+                dropped_slices: 0,
+                fec_recovered_slices: 0,
             };
         }
         if let Some(last) = self.last_completed_frame
-            && slice.frame_id <= last {
+            && is_frame_id_older_or_eq(slice.frame_id, last) {
                 return ReassembleOutput {
                     completed: None,
                     dropped_incomplete: false,
+                    dropped_slices: 0,
+                    fec_recovered_slices: 0,
                 };
             }
 
@@ -252,12 +274,14 @@ impl FrameReassembler {
             return ReassembleOutput {
                 completed: None,
                 dropped_incomplete: false,
+                dropped_slices: 0,
+                fec_recovered_slices: 0,
             };
         }
 
         partial.insert_slice(slice.slice_index, slice.payload);
-        partial.try_recover_fec();
-        self.finalize_or_evict(frame_id)
+        let recovered = partial.try_recover_fec();
+        self.finalize_or_evict(frame_id, recovered)
     }
 
     pub fn push_fec(&mut self, fec: VideoFecPacket) -> ReassembleOutput {
@@ -265,13 +289,17 @@ impl FrameReassembler {
             return ReassembleOutput {
                 completed: None,
                 dropped_incomplete: false,
+                dropped_slices: 0,
+                fec_recovered_slices: 0,
             };
         }
         if let Some(last) = self.last_completed_frame
-            && fec.frame_id <= last {
+            && is_frame_id_older_or_eq(fec.frame_id, last) {
                 return ReassembleOutput {
                     completed: None,
                     dropped_incomplete: false,
+                    dropped_slices: 0,
+                    fec_recovered_slices: 0,
                 };
             }
 
@@ -288,16 +316,19 @@ impl FrameReassembler {
             return ReassembleOutput {
                 completed: None,
                 dropped_incomplete: false,
+                dropped_slices: 0,
+                fec_recovered_slices: 0,
             };
         }
 
         partial.insert_fec(fec);
-        partial.try_recover_fec();
-        self.finalize_or_evict(frame_id)
+        let recovered = partial.try_recover_fec();
+        self.finalize_or_evict(frame_id, recovered)
     }
 
-    fn finalize_or_evict(&mut self, frame_id: u32) -> ReassembleOutput {
+    fn finalize_or_evict(&mut self, frame_id: u32, fec_recovered_slices: u32) -> ReassembleOutput {
         let mut dropped_incomplete = false;
+        let mut dropped_slices = 0u32;
         let is_complete = self
             .partials
             .get(&frame_id)
@@ -309,30 +340,50 @@ impl FrameReassembler {
                 .partials
                 .keys()
                 .copied()
-                .filter(|&k| k < frame_id)
+                .filter(|&k| is_frame_id_older(k, frame_id))
                 .collect();
             for k in older_keys {
-                if self.partials.remove(&k).is_some() {
+                if let Some(stale) = self.partials.remove(&k) {
                     dropped_incomplete = true;
+                    dropped_slices = dropped_slices.saturating_add(stale.missing_slice_count());
                 }
             }
             self.last_completed_frame = Some(frame_id);
             return ReassembleOutput {
                 completed: Some(partial.assemble(frame_id)),
                 dropped_incomplete,
+                dropped_slices,
+                fec_recovered_slices,
             };
         }
 
         while self.partials.len() > self.max_in_flight {
-            if let Some(oldest_key) = self.partials.keys().next().copied() {
-                self.partials.remove(&oldest_key);
+            let oldest_opt = self
+                .partials
+                .keys()
+                .copied()
+                .min_by(|&a, &b| {
+                    if a == b {
+                        std::cmp::Ordering::Equal
+                    } else if is_frame_id_older(a, b) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                });
+            if let Some(oldest_key) = oldest_opt
+                && let Some(stale) = self.partials.remove(&oldest_key)
+            {
                 dropped_incomplete = true;
+                dropped_slices = dropped_slices.saturating_add(stale.missing_slice_count());
             }
         }
 
         ReassembleOutput {
             completed: None,
             dropped_incomplete,
+            dropped_slices,
+            fec_recovered_slices,
         }
     }
 

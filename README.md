@@ -9,10 +9,10 @@
 
 ## 核心特性
 
-- **零服务端 P2P 联机与端到端加密**
+- **免装驱动跨省/热点一键联机与端到端加密**
   - 支持 **局域网 UDP 广播自动发现**（默认发现端口 `47890`）、**IPv4 / IPv6 / 虚拟局域网直连**（默认端口 `47891`）。
-  - 跨网 NAT 支持基于 **公共 STUN 口令打洞**（交换紧凑 `RM1:H:` / `RM1:G:` 口令并自动识别剪贴板），内置 Cone / Symmetric NAT 兼容诊断。
-  - 全链路采用 **`Noise_XX`（Curve25519 + ChaCha20-Poly1305 + BLAKE2s）** 端到端加密，并支持 4 位房间 PIN 码 PSK 校验。
+  - 房主开房后自动生成 **房间口令 (`RM1:H:`)**，好友粘贴点击 **「一键加入房间」** 即可：优先走局域网/IPv6/直连，遇到手机热点或双对称型 NAT 限制时自动无感启动内置 **EasyTier 无驱动用户态备用通道（`--no-tun`，无需安装虚拟网卡或管理员权限）**，并自动切换省流保护档位。设置页支持填写自定义 EasyTier 节点；高级折叠区仍保留纯 P2P `RM1:G:` 回执码打洞模式。
+  - 全链路采用 **`Noise_XX`（Curve25519 + ChaCha20-Poly1305 + BLAKE2s）** 端到端加密（备用通道仅转发密文），并支持 4 位房间 PIN 码 PSK 校验。
 - **混合显卡零拷贝硬件管线**
   - 房主端支持 **DXGI Desktop Duplication 整屏采集** 与 **Windows.Graphics.Capture (WGC) 单游戏窗口采集**（防止切屏隐私泄露）。
   - 通过 **Media Foundation** 自动适配 **NVIDIA NVENC / AMD AMF / Intel QSV**（D3D11 零拷贝直通 -> CPU Staging 硬编 -> Windows 内置软件 H.264 MFT 兜底），支持 `720p30` / `720p60` / `720p120` / `1080p60` 与单编码多路扇出。
@@ -20,7 +20,7 @@
 - **防开黑回声进程级音频**
   - 基于 **WASAPI + Opus 10ms** 低延迟音频流，在 Windows 10 2004+ / Windows 11 上支持 **按进程树抓取游戏声音**，彻底隔离 KOOK / Discord / YY / QQ 语音回声；目标游戏退出时自动静音防泄露。
 - **弱网 4 车道优先级调度与抗丢包**
-  - 严格抢占式发送车道（控制信令/震动 -> 手柄键鼠输入 -> 10ms 音频 -> 微步调视频分片），配合 **关键帧 XOR FEC** 与 **AIMD 动态码率自适应**。
+  - 严格抢占式发送车道（控制信令/震动 -> 手柄键鼠输入 -> 10ms 音频 -> 码率感知微步调视频分片），配合 **关键帧与 P 帧动态 XOR FEC**、**Opus 冗余/PLC 音频补帧** 与 **实测丢包驱动的 AIMD 动态码率自适应**。
 - **P1～P4 虚拟手柄与三道安全护栏**
   - 房主端通过 **ViGEmBus** 虚拟 Xbox 360 手柄并支持马达震动回传，掉线 60 秒内自动保留席位。
   - 无手柄好友支持 **键盘模拟虚拟 Xbox 手柄**（内置交互式手柄图示改键与热更新保存）。
@@ -67,14 +67,17 @@
 ### 从源码运行或打包
 
 ```powershell
-# 1. 安装前端依赖
+# 1. 拉取内置无驱动备用通道组件（EasyTier v2.6.4，LGPL-3.0）
+.\scripts\fetch-easytier.ps1
+
+# 2. 安装前端依赖
 cd apps/remoaster-app
 npm install
 
-# 2. 启动 Tauri 桌面端开发模式
+# 3. 启动 Tauri 桌面端开发模式
 npm run tauri dev
 
-# 3. 构建 Windows 安装包（产物位于 target/release/bundle/nsis/）
+# 4. 构建 Windows 安装包（产物位于 target/release/bundle/nsis/）
 npm run tauri build
 ```
 
@@ -88,4 +91,4 @@ cargo test --workspace
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源。安装包中可选内置的独立无驱动备用通道子进程组件 [EasyTier](https://github.com/EasyTier/EasyTier) 基于 **LGPL-3.0** 协议分发，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

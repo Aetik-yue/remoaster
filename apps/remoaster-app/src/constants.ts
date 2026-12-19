@@ -33,7 +33,8 @@ export const PATH_LABEL: Record<NetPathKind, string> = {
   VirtualLan: "虚拟局域网",
   DirectIpv6: "IPv6 直连",
   DirectIpv4: "IPv4 直连",
-  StunPunched: "STUN P2P 打洞",
+  StunPunched: "STUN P2P 直连",
+  Relay: "备用加速通道",
 };
 
 export const QUALITY_PRESETS: Array<{

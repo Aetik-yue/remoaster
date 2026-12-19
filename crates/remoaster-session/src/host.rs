@@ -31,6 +31,7 @@ struct PeerTelemetryState {
     rtt_ms: f32,
     jitter_ms: f32,
     loss_pct: f32,
+    video_loss_pct: f32,
     path_kind: Option<NetPathKind>,
     last_gamepad_seq: u32,
 }
@@ -60,11 +61,21 @@ enum HostCmd {
 pub struct HostSessionHandle {
     cmd_tx: mpsc::UnboundedSender<HostCmd>,
     latest_status: Arc<Mutex<HostStatusSnapshot>>,
+    host_pubkey: [u8; 32],
+    room_salt: [u8; 16],
 }
 
 impl HostSessionHandle {
     pub fn snapshot(&self) -> HostStatusSnapshot {
         self.latest_status.lock().clone()
+    }
+
+    pub fn host_pubkey(&self) -> [u8; 32] {
+        self.host_pubkey
+    }
+
+    pub fn room_salt(&self) -> [u8; 16] {
+        self.room_salt
     }
 
     pub async fn create_invite_token(&self) -> Result<HostStatusSnapshot, SessionError> {
@@ -165,6 +176,8 @@ pub fn start_host_session(
         preset_kbps
     };
     let bitrate_arc = Arc::new(AtomicU32::new(init_kbps));
+    let worst_loss_tenths = Arc::new(AtomicU32::new(0));
+    let has_non_lan_peer = Arc::new(AtomicBool::new(false));
     let force_idr = Arc::new(AtomicBool::new(true));
     let stop_media = Arc::new(AtomicBool::new(false));
     let content_rect_arc = Arc::new(Mutex::new(NormalizedRect::default()));
@@ -183,6 +196,8 @@ pub fn start_host_session(
         let stop_v = Arc::clone(&stop_media);
         let force_idr_v = Arc::clone(&force_idr);
         let bitrate_v = Arc::clone(&bitrate_arc);
+        let loss_v = Arc::clone(&worst_loss_tenths);
+        let non_lan_v = Arc::clone(&has_non_lan_peer);
         let rect_v = Arc::clone(&content_rect_arc);
         let bounds_v = Arc::clone(&capture_bounds_arc);
         let enc_info_v = Arc::clone(&encoder_info_arc);
@@ -200,6 +215,8 @@ pub fn start_host_session(
                 stop_v,
                 force_idr_v,
                 bitrate_v,
+                loss_v,
+                non_lan_v,
                 rect_v,
                 bounds_v,
                 enc_info_v,
@@ -307,18 +324,24 @@ pub fn start_host_session(
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HostCmd>();
+    net.set_pacing_bitrate_kbps(init_kbps);
     let _ = video_start_tx.send((net.clone(), cmd_tx.clone()));
 
     let latest_status_bg = Arc::clone(&latest_status);
+    let host_pubkey = net.pubkey();
+    let room_salt = net.room_salt();
     let handle = HostSessionHandle {
         cmd_tx,
         latest_status,
+        host_pubkey,
+        room_salt,
     };
 
     tokio::spawn(async move {
         let mut peer_stats: HashMap<SessionId, PeerTelemetryState> = HashMap::new();
         let min_aimd_kbps = if fps <= 30 { 1_500 } else { 2_000 };
-        let mut aimd = AimdController::new(min_aimd_kbps, init_kbps.max(min_aimd_kbps), init_kbps);
+        let base_max_kbps = init_kbps.max(min_aimd_kbps);
+        let mut aimd = AimdController::new(min_aimd_kbps, base_max_kbps, init_kbps);
         let mut last_pli_handled = Instant::now() - Duration::from_secs(1);
         let mut audio_seq: u32 = 0;
         let mut prev_opus: Option<Vec<u8>> = None;
@@ -535,9 +558,11 @@ pub fn start_host_session(
                                 rtt_ms: 0.0,
                                 jitter_ms: 0.0,
                                 loss_pct: 0.0,
+                                video_loss_pct: 0.0,
                                 path_kind: Some(path_kind),
                                 last_gamepad_seq: 0,
                             });
+                            sync_peer_network_policy(&peer_stats, &mut aimd, base_max_kbps, &bitrate_arc, &net, &worst_loss_tenths, &has_non_lan_peer);
 
                             let enc_name = encoder_info_arc
                                 .lock()
@@ -599,6 +624,30 @@ pub fn start_host_session(
                                         force_idr.store(true, Ordering::Relaxed);
                                     }
                                 }
+                                AppMessage::TelemetryReport(rep) => {
+                                    if let Some(st) = peer_stats.get_mut(&session_id) {
+                                        st.video_loss_pct = rep.loss_pct.clamp(0.0, 100.0);
+                                        if rep.path_kind == NetPathKind::Relay
+                                            && st.path_kind != Some(NetPathKind::Relay)
+                                        {
+                                            st.path_kind = Some(NetPathKind::Relay);
+                                            net.set_peer_path_kind(session_id, NetPathKind::Relay);
+                                            publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
+                                        }
+                                    }
+                                    sync_peer_network_policy(&peer_stats, &mut aimd, base_max_kbps, &bitrate_arc, &net, &worst_loss_tenths, &has_non_lan_peer);
+                                    if config.enable_aimd {
+                                        let worst_rtt = peer_stats.values().map(|s| s.rtt_ms).fold(0.0f32, f32::max);
+                                        let worst_loss = peer_stats
+                                            .values()
+                                            .map(|s| s.loss_pct.max(s.video_loss_pct))
+                                            .fold(0.0f32, f32::max);
+                                        if let Some(next_kbps) = aimd.update(Instant::now(), worst_rtt, worst_loss) {
+                                            bitrate_arc.store(next_kbps, Ordering::Relaxed);
+                                            net.set_pacing_bitrate_kbps(next_kbps);
+                                        }
+                                    }
+                                }
                                 AppMessage::Control(ControlMessage::Leave) => {
                                     kbm_injector.zero_session(session_id);
                                     if let Some(seat) = seat_mgr.disconnect_guest(session_id, false, Instant::now())
@@ -606,6 +655,7 @@ pub fn start_host_session(
                                             pm.detach_seat(seat);
                                         }
                                     peer_stats.remove(&session_id);
+                                    sync_peer_network_policy(&peer_stats, &mut aimd, base_max_kbps, &bitrate_arc, &net, &worst_loss_tenths, &has_non_lan_peer);
                                     net.disconnect_peer(session_id, "left cleanly");
                                     publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
                                 }
@@ -617,13 +667,20 @@ pub fn start_host_session(
                                 st.rtt_ms = rtt_ms;
                                 st.jitter_ms = jitter_ms;
                                 st.loss_pct = loss_pct;
-                                st.path_kind = Some(path_kind);
+                                if st.path_kind != Some(NetPathKind::Relay) {
+                                    st.path_kind = Some(path_kind);
+                                }
                             }
+                            sync_peer_network_policy(&peer_stats, &mut aimd, base_max_kbps, &bitrate_arc, &net, &worst_loss_tenths, &has_non_lan_peer);
                             if config.enable_aimd {
                                 let worst_rtt = peer_stats.values().map(|s| s.rtt_ms).fold(0.0f32, f32::max);
-                                let worst_loss = peer_stats.values().map(|s| s.loss_pct).fold(0.0f32, f32::max);
+                                let worst_loss = peer_stats
+                                    .values()
+                                    .map(|s| s.loss_pct.max(s.video_loss_pct))
+                                    .fold(0.0f32, f32::max);
                                 if let Some(next_kbps) = aimd.update(Instant::now(), worst_rtt, worst_loss) {
                                     bitrate_arc.store(next_kbps, Ordering::Relaxed);
+                                    net.set_pacing_bitrate_kbps(next_kbps);
                                 }
                             }
                         }
@@ -635,6 +692,7 @@ pub fn start_host_session(
                                     pm.detach_seat(seat);
                                 }
                             peer_stats.remove(&session_id);
+                            sync_peer_network_policy(&peer_stats, &mut aimd, base_max_kbps, &bitrate_arc, &net, &worst_loss_tenths, &has_non_lan_peer);
                             publish_host_status(&latest_status_bg, &seat_mgr, &peer_stats, &ui_tx, &beacon_tx, &config, &net, &bitrate_arc, &measured_fps_arc, &encoder_info_arc);
                         }
                     }
@@ -804,6 +862,44 @@ fn publish_host_status(
     let _ = ui_tx.send(SessionEvent::HostUpdated(snap));
 }
 
+const RELAY_BITRATE_CAP_KBPS: u32 = 3_200;
+
+fn sync_peer_network_policy(
+    peer_stats: &HashMap<SessionId, PeerTelemetryState>,
+    aimd: &mut AimdController,
+    base_max_kbps: u32,
+    bitrate_arc: &Arc<AtomicU32>,
+    net: &HostNetHandle,
+    worst_loss_tenths: &Arc<AtomicU32>,
+    has_non_lan_peer: &Arc<AtomicBool>,
+) {
+    let any_relay = peer_stats
+        .values()
+        .any(|s| s.path_kind == Some(NetPathKind::Relay));
+    let any_non_lan = peer_stats
+        .values()
+        .any(|s| matches!(s.path_kind, Some(NetPathKind::StunPunched | NetPathKind::DirectIpv4 | NetPathKind::DirectIpv6 | NetPathKind::Relay)));
+    has_non_lan_peer.store(any_non_lan, Ordering::Relaxed);
+
+    let worst_loss = peer_stats
+        .values()
+        .map(|s| s.loss_pct.max(s.video_loss_pct))
+        .fold(0.0f32, f32::max);
+    worst_loss_tenths.store((worst_loss * 10.0).round().clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
+
+    let effective_max = if any_relay {
+        base_max_kbps.min(RELAY_BITRATE_CAP_KBPS)
+    } else {
+        base_max_kbps
+    };
+    aimd.set_max_kbps(effective_max);
+    let next = aimd.current_kbps();
+    if bitrate_arc.load(Ordering::Relaxed) > effective_max {
+        bitrate_arc.store(next, Ordering::Relaxed);
+        net.set_pacing_bitrate_kbps(next);
+    }
+}
+
 fn build_seat_snapshots(
     seat_mgr: &SeatManager,
     peer_stats: &HashMap<SessionId, PeerTelemetryState>,
@@ -822,7 +918,7 @@ fn build_seat_snapshots(
                 allow_mouse: s.allow_mouse,
                 rtt_ms: stats.map_or(0.0, |p| p.rtt_ms),
                 jitter_ms: stats.map_or(0.0, |p| p.jitter_ms),
-                loss_pct: stats.map_or(0.0, |p| p.loss_pct),
+                loss_pct: stats.map_or(0.0, |p| p.loss_pct.max(p.video_loss_pct)),
                 path_kind: stats.and_then(|p| p.path_kind),
             }
         })
@@ -839,6 +935,8 @@ fn run_host_video_loop(
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     bitrate_arc: Arc<AtomicU32>,
+    worst_loss_tenths: Arc<AtomicU32>,
+    has_non_lan_peer: Arc<AtomicBool>,
     content_rect_arc: Arc<Mutex<NormalizedRect>>,
     capture_bounds_arc: Arc<Mutex<CaptureBounds>>,
     encoder_info_arc: Arc<Mutex<Option<EncoderInfo>>>,
@@ -903,8 +1001,20 @@ fn run_host_video_loop(
                     height: bh,
                 };
 
-                let fec_group = if enc_frame.is_keyframe && enable_fec {
+                let loss_pct = worst_loss_tenths.load(Ordering::Relaxed) as f32 / 10.0;
+                let non_lan = has_non_lan_peer.load(Ordering::Relaxed);
+                let fec_group = if !enable_fec {
+                    0
+                } else if enc_frame.is_keyframe {
+                    if loss_pct >= 3.0 { 3 } else { 4 }
+                } else if loss_pct >= 5.0 {
+                    3
+                } else if loss_pct >= 2.0 {
                     4
+                } else if loss_pct >= 0.5 {
+                    6
+                } else if non_lan {
+                    8
                 } else {
                     0
                 };

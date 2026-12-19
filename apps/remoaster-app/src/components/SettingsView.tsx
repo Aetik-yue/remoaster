@@ -18,8 +18,8 @@ import {
 } from "../background";
 import { SEAT_COLOR } from "../constants";
 import { ResolvedTheme, ThemePreference } from "../theme";
-import { UpdateCheckResult, UpdateDownloadProgress } from "../types";
-import { PrecisionSlider, SegmentedDeck } from "./HardwareControls";
+import { RelayStatusSnapshot, UpdateCheckResult, UpdateDownloadProgress } from "../types";
+import { PrecisionSlider, RockerSwitch, SegmentedDeck } from "./HardwareControls";
 
 interface SettingsViewProps {
   themePref: ThemePreference;
@@ -40,6 +40,9 @@ interface SettingsViewProps {
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
   onOpenReleasePage: (url?: string) => void;
+  relayStatus: RelayStatusSnapshot | null;
+  onSaveRelaySettings: (enabled: boolean, customPeers: string[]) => void;
+  onOpenEasytierRepo: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -72,9 +75,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onCheckUpdate,
   onInstallUpdate,
   onOpenReleasePage,
+  relayStatus,
+  onSaveRelaySettings,
+  onOpenEasytierRepo,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [customPeersText, setCustomPeersText] = useState("");
+  const [peersDirty, setPeersDirty] = useState(false);
+
+  React.useEffect(() => {
+    if (!peersDirty && relayStatus) {
+      setCustomPeersText(relayStatus.custom_peers.join("\n"));
+    }
+  }, [relayStatus, peersDirty]);
 
   const previewMediaStyle = buildBackdropMediaStyle(bgConfig, resolvedTheme, customImageUrl);
   const controlsDisabled =
@@ -109,7 +123,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="surface-head">
           <div className="row" style={{ gap: 8 }}>
             <span className="surface-title">软件版本与自动更新</span>
-            <span className="chip mono">当前 v{appVersion || "0.1.5"}</span>
+            <span className="chip mono">当前 v{appVersion || "0.1.6"}</span>
             {updateInfo?.has_update ? (
               <span className="chip amber">发现新版本 v{updateInfo.latest_version}</span>
             ) : updateInfo ? (
@@ -193,6 +207,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             启动时自动静默检查 GitHub 最新版本；发现新版本后可直接应用内下载安装包并自动拉起升级，无需手动去网页查找。
           </span>
         )}
+      </section>
+
+      <section className="surface-box update-card">
+        <div className="surface-head">
+          <div className="row" style={{ gap: 8 }}>
+            <span className="surface-title">跨网备用加速通道（免装驱动）</span>
+            {relayStatus?.available ? (
+              <span className="chip green">已内置就绪</span>
+            ) : (
+              <span className="chip amber">缺少组件</span>
+            )}
+            {relayStatus?.host_active && <span className="chip green">房主通道在线</span>}
+            {relayStatus?.guest_active && <span className="chip green">好友通道在线</span>}
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onOpenEasytierRepo}
+            title="EasyTier 开源项目主页（LGPL-3.0）"
+          >
+            <ExternalLink size={12} /> EasyTier 开源说明
+          </button>
+        </div>
+
+        <RockerSwitch
+          title="默认开启备用加速通道"
+          description="直连不通（如手机热点、跨省双层内网）时自动切换内置无驱动通道，无需安装任何第三方软件。"
+          checked={relayStatus?.enabled ?? true}
+          onChange={(enabled) => {
+            const peers = customPeersText
+              .split(/\r?\n|,|;/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            onSaveRelaySettings(enabled, peers);
+          }}
+        />
+
+        <details className="advanced-fold">
+          <summary>自定义加速节点（可选 · 留空使用内置免费节点）</summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+            <textarea
+              className="hw-textarea mono"
+              rows={2}
+              placeholder={"示例（每行一个，普通用户留空即可）：\ntcp://你的节点IP:11010"}
+              value={customPeersText}
+              onChange={(e) => {
+                setCustomPeersText(e.target.value);
+                setPeersDirty(true);
+              }}
+            />
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <span className="field-hint">
+                内置免费社区节点仅作兜底应急（自动省流）；若未来拥堵或想更低延迟，可填入自建 EasyTier 节点地址。
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  const peers = customPeersText
+                    .split(/\r?\n|,|;/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  setPeersDirty(false);
+                  onSaveRelaySettings(relayStatus?.enabled ?? true, peers);
+                }}
+              >
+                保存节点
+              </button>
+            </div>
+          </div>
+        </details>
+
+        <span className="field-hint">
+          本功能内置未修改的开源组件 <strong>EasyTier</strong>（LGPL-3.0 协议）作为独立无驱动子进程运行，仅转发端到端加密后的流量，不会创建虚拟网卡或申请管理员权限。
+        </span>
       </section>
 
       <div className="workbench-split">

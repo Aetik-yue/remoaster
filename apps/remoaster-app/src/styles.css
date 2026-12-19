@@ -202,6 +202,30 @@ textarea:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.advanced-fold {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  padding: 10px 14px;
+}
+
+.advanced-fold summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+  list-style-position: inside;
+}
+
+.advanced-fold summary:hover {
+  color: var(--text-primary);
+}
+
+.advanced-fold[open] summary {
+  color: var(--text-primary);
+}
+
 code {
   font-family: var(--font-mono);
   font-size: 0.9em;

@@ -578,3 +578,69 @@ async fn symmetric_host_punches_through_to_cone_guest_via_incoming_probe() {
     guest.disconnect().await;
     host.shutdown();
 }
+
+#[test]
+fn scheduler_bitrate_aware_pacing_throttles_low_bitrate_bursts() {
+    let mut sched = PriorityScheduler::default();
+    sched.set_target_bitrate_kbps(3_000);
+    let t0 = Instant::now();
+    for i in 0..6u16 {
+        sched.enqueue(AppMessage::VideoSlice(VideoSlicePacket {
+            frame_id: 1,
+            codec: VideoCodec::H264,
+            is_keyframe: false,
+            capture_ts_us: 1000,
+            slice_index: i,
+            total_slices: 6,
+            payload: vec![7; 100],
+        }));
+    }
+    // At 3 Mbps, burst base drops from 5 down to 2 slices
+    assert!(matches!(sched.pop_next(t0), PopDecision::Ready(_)));
+    assert!(matches!(sched.pop_next(t0), PopDecision::Ready(_)));
+    match sched.pop_next(t0) {
+        PopDecision::WaitUntil(deadline) => {
+            let wait = deadline.duration_since(t0);
+            assert!(
+                wait >= Duration::from_millis(2),
+                "expected bitrate-aware pacing delay >= 2ms at 3Mbps, got {wait:?}"
+            );
+        }
+        other => panic!("expected WaitUntil, got {other:?}"),
+    }
+}
+
+#[test]
+fn relay_credentials_are_deterministic_and_isolated() {
+    let salt_a = [1u8; 16];
+    let salt_b = [2u8; 16];
+    let host_pk = [3u8; 32];
+    let (n1, s1) = remoaster_net::derive_relay_credentials(&salt_a, &host_pk);
+    let (n2, s2) = remoaster_net::derive_relay_credentials(&salt_a, &host_pk);
+    let (n3, s3) = remoaster_net::derive_relay_credentials(&salt_b, &host_pk);
+    assert_eq!((&n1, &s1), (&n2, &s2));
+    assert_ne!(n1, n3);
+    assert_ne!(s1, s3);
+    assert!(n1.starts_with("rm-"));
+
+    let oct = remoaster_net::derive_relay_guest_octet(&host_pk);
+    assert!((2..=254).contains(&oct));
+}
+
+#[test]
+fn aimd_baseline_rtt_drifts_gently_on_clean_cross_province_link() {
+    let mut aimd = AimdController::new(2000, 8000, 5000);
+    let mut t = Instant::now();
+    // Low initial RTT sample (e.g. 15ms)
+    assert_eq!(aimd.update(t, 15.0, 0.0), None);
+    // Simulate a clean route shift to 42ms (zero loss). Should stay calm once baseline drifts upward.
+    for _ in 0..80 {
+        t += Duration::from_millis(500);
+        let _ = aimd.update(t, 42.0, 0.0);
+    }
+    let after = aimd.update(t + Duration::from_secs(3), 45.0, 0.0);
+    assert!(
+        after.is_none_or(|kbps| kbps >= 5000),
+        "baseline should drift up to tolerate clean 45ms route without slashing bitrate, got {after:?}"
+    );
+}

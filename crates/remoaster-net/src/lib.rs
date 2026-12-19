@@ -10,14 +10,17 @@ pub mod scheduler;
 pub mod stun;
 
 pub use aimd::AimdController;
-pub use candidates::{collect_local_candidates, compute_punch_mac};
+pub use candidates::{
+    collect_local_candidates, compute_punch_mac, derive_relay_credentials,
+    derive_relay_guest_octet, pick_primary_local_ipv4,
+};
 pub use crypto::{EncryptedChannel, PeerKeypair, ReplayWindow};
 pub use discovery::{DiscoveredRoom, default_discovery_port, run_lan_broadcaster, scan_lan_rooms};
 pub use error::NetError;
 pub use guest_transport::{
     GuestNetEvent, GuestNetHandle, PreparedStunJoin, connect_guest_direct,
-    connect_guest_direct_with_keypair, connect_guest_with_prepared, prepare_stun_join,
-    prepare_stun_join_with_keypair,
+    connect_guest_direct_with_keypair, connect_guest_direct_with_options,
+    connect_guest_with_prepared, prepare_stun_join, prepare_stun_join_with_keypair,
 };
 pub use host_transport::{HostNetEvent, HostNetHandle, SessionId, start_host_network};
 pub use mux::{MuxReaderGuard, MuxUdpSocket, StunProbeReport};

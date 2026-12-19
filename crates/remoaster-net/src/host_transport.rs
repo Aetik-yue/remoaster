@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -21,7 +22,7 @@ use crate::mux::{
 
 pub type SessionId = u32;
 
-const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 const PUNCH_WINDOW: Duration = Duration::from_secs(90);
@@ -100,6 +101,10 @@ enum HostNetCmd {
         session_id: SessionId,
         reason: String,
     },
+    SetPeerPathKind {
+        session_id: SessionId,
+        path_kind: NetPathKind,
+    },
     Shutdown,
 }
 
@@ -110,6 +115,7 @@ pub struct HostNetHandle {
     keypair: PeerKeypair,
     room_salt: [u8; 16],
     requires_pin: bool,
+    pacing_bitrate_kbps: Arc<AtomicU32>,
 }
 
 impl HostNetHandle {
@@ -125,8 +131,25 @@ impl HostNetHandle {
         self.keypair.public
     }
 
+    pub fn room_salt(&self) -> [u8; 16] {
+        self.room_salt
+    }
+
     pub fn pubkey_fingerprint(&self) -> String {
         self.keypair.fingerprint()
+    }
+
+    pub fn set_pacing_bitrate_kbps(&self, kbps: u32) {
+        self.pacing_bitrate_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    pub fn set_peer_path_kind(&self, session_id: SessionId, path_kind: NetPathKind) {
+        let _ = self
+            .cmd_tx
+            .send(HostNetCmd::SetPeerPathKind {
+                session_id,
+                path_kind,
+            });
     }
 
     pub fn send_to_peer(&self, session_id: SessionId, msg: AppMessage) {
@@ -222,12 +245,16 @@ pub fn start_host_network(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HostNetCmd>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<HostNetEvent>();
 
+    let pacing_bitrate_kbps = Arc::new(AtomicU32::new(0));
+    let pacing_for_loop = Arc::clone(&pacing_bitrate_kbps);
+
     let handle = HostNetHandle {
         cmd_tx,
         sock: Arc::clone(&sock),
         keypair: keypair.clone(),
         room_salt,
         requires_pin,
+        pacing_bitrate_kbps,
     };
 
     tokio::spawn(async move {
@@ -281,6 +308,11 @@ pub fn start_host_network(
                                     session_id,
                                     reason,
                                 });
+                            }
+                        }
+                        HostNetCmd::SetPeerPathKind { session_id, path_kind } => {
+                            if let Some(peer) = peers.get_mut(&session_id) {
+                                peer.path_kind = path_kind;
                             }
                         }
                         HostNetCmd::Shutdown => break,
@@ -508,6 +540,7 @@ pub fn start_host_network(
                                             Arc::clone(&sock),
                                             remote_addr,
                                             Arc::clone(&chan_arc),
+                                            Some(Arc::clone(&pacing_for_loop)),
                                         );
                                         let _ = out_tx.send(AppMessage::Pong {
                                             seq: 0,
@@ -650,7 +683,7 @@ pub fn start_host_network(
                             continue;
                         }
                         if now.duration_since(peer.last_rx) > PEER_IDLE_TIMEOUT {
-                            dead.push((*sid, "peer timed out (>5s)".to_string()));
+                            dead.push((*sid, "peer timed out (>6s)".to_string()));
                             continue;
                         }
                         if now.duration_since(peer.last_ping_sent) >= PING_INTERVAL {

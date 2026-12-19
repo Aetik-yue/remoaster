@@ -31,6 +31,7 @@ import {
 import {
   AudioSourceConfig,
   CaptureSourceConfig,
+  ConnectProgressEvent,
   EnvironmentDiagnostics,
   GuestJoinConfig,
   GuestStatusSnapshot,
@@ -39,6 +40,7 @@ import {
   KeyboardGamepadMap,
   LanRoomInfo,
   QualityPreset,
+  RelayStatusSnapshot,
   SeatId,
   SessionEvent,
   StunJoinPrepResult,
@@ -100,8 +102,12 @@ export default function App() {
   // Clipboard hint
   const [clipboardTokenHint, setClipboardTokenHint] = useState<string | null>(null);
 
+  // Driverless backup relay state
+  const [relayStatus, setRelayStatus] = useState<RelayStatusSnapshot | null>(null);
+  const [connectProgress, setConnectProgress] = useState<ConnectProgressEvent | null>(null);
+
   // App update state
-  const [appVersion, setAppVersion] = useState("0.1.5");
+  const [appVersion, setAppVersion] = useState("0.1.6");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -230,6 +236,9 @@ export default function App() {
     void invoke<KeyboardGamepadMap>("load_saved_keymap")
       .then((km) => setKeymap(km))
       .catch(() => {});
+    void invoke<RelayStatusSnapshot>("get_relay_status")
+      .then((st) => setRelayStatus(st))
+      .catch(() => {});
 
     const unlistenPromise = listen<SessionEvent>("session-event", (ev) => {
       const msg = ev.payload;
@@ -250,6 +259,17 @@ export default function App() {
       "update-download-progress",
       (ev) => {
         setDownloadProgress(ev.payload);
+      }
+    );
+
+    const unlistenRelayPromise = listen<RelayStatusSnapshot>("relay-status", (ev) => {
+      setRelayStatus(ev.payload);
+    });
+
+    const unlistenConnectProgressPromise = listen<ConnectProgressEvent>(
+      "connect-progress",
+      (ev) => {
+        setConnectProgress(ev.payload);
       }
     );
 
@@ -274,6 +294,8 @@ export default function App() {
       window.removeEventListener("focus", onFocus);
       void unlistenPromise.then((fn) => fn());
       void unlistenProgressPromise.then((fn) => fn());
+      void unlistenRelayPromise.then((fn) => fn());
+      void unlistenConnectProgressPromise.then((fn) => fn());
     };
   }, [loadDiagnostics, handleCheckUpdate]);
 
@@ -539,6 +561,48 @@ export default function App() {
     }
   };
 
+  const handleJoinSmart = async (rawInvite?: string) => {
+    const hostToken = (rawInvite ?? hostTokenInput).trim();
+    if (!hostToken) return;
+    setBusy(true);
+    setBanner(null);
+    setConnectProgress({ stage: "direct", message: "正在尝试快速直连…" });
+    try {
+      const snap = await invoke<GuestStatusSnapshot>("guest_join_smart", {
+        hostToken,
+        config: buildGuestConfig(),
+      });
+      setGuestStatus(snap);
+      setStunPrep(null);
+      setClipboardTokenHint(null);
+    } catch (e) {
+      setBanner({ kind: "error", text: `加入房间失败: ${String(e)}` });
+    } finally {
+      setConnectProgress(null);
+      setBusy(false);
+    }
+  };
+
+  const handleSaveRelaySettings = async (enabled: boolean, customPeers: string[]) => {
+    try {
+      const next = await invoke<RelayStatusSnapshot>("save_relay_settings", {
+        enabled,
+        customPeers,
+      });
+      setRelayStatus(next);
+      setBanner({
+        kind: "info",
+        text: enabled
+          ? next.custom_peers.length > 0
+            ? `已保存 ${next.custom_peers.length} 个自定义加速节点（重启房间/重连生效）`
+            : "已开启内置免驱动备用通道（重启房间/重连生效）"
+          : "已关闭备用加速通道（仅使用局域网与纯直连）",
+      });
+    } catch (e) {
+      setBanner({ kind: "error", text: `保存备用通道设置失败: ${String(e)}` });
+    }
+  };
+
   const handlePrepareStun = async (rawInvite?: string) => {
     const hostToken = (rawInvite ?? hostTokenInput).trim();
     if (!hostToken) return;
@@ -775,17 +839,32 @@ export default function App() {
                 </span>
                 <div className="row">
                   {clipboardTokenHint.startsWith("RM1:H:") ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => {
-                        handleSelectTab("guest");
-                        setHostTokenInput(clipboardTokenHint);
-                        void handlePrepareStun(clipboardTokenHint);
-                      }}
-                    >
-                      导入并生成回执
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={busy}
+                        onClick={() => {
+                          handleSelectTab("guest");
+                          setHostTokenInput(clipboardTokenHint);
+                          void handleJoinSmart(clipboardTokenHint);
+                        }}
+                      >
+                        一键加入房间
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => {
+                          handleSelectTab("guest");
+                          setHostTokenInput(clipboardTokenHint);
+                          void handlePrepareStun(clipboardTokenHint);
+                        }}
+                      >
+                        生成回执码
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"
@@ -818,6 +897,7 @@ export default function App() {
             diag={diag}
             busy={busy}
             hostStatus={hostStatus}
+            relayStatus={relayStatus}
             roomName={roomName}
             setRoomName={setRoomName}
             hostPin={hostPin}
@@ -870,6 +950,8 @@ export default function App() {
             diag={diag}
             busy={busy}
             guestStatus={guestStatus}
+            relayStatus={relayStatus}
+            connectProgress={connectProgress}
             guestNickname={guestNickname}
             setGuestNickname={setGuestNickname}
             guestPin={guestPin}
@@ -887,6 +969,7 @@ export default function App() {
             stunPrep={stunPrep}
             onScanLan={() => void handleScanLan()}
             onJoinDirect={(addr) => void handleJoinDirect(addr)}
+            onJoinSmart={(raw) => void handleJoinSmart(raw)}
             onPrepareStun={() => void handlePrepareStun()}
             onConnectStun={() => void handleConnectStun()}
             onDisconnect={() => void handleDisconnectGuest()}
@@ -929,6 +1012,9 @@ export default function App() {
             onCheckUpdate={() => void handleCheckUpdate(false)}
             onInstallUpdate={() => void handleInstallUpdate()}
             onOpenReleasePage={(url) => void handleOpenReleasePage(url)}
+            relayStatus={relayStatus}
+            onSaveRelaySettings={(enabled, peers) => void handleSaveRelaySettings(enabled, peers)}
+            onOpenEasytierRepo={() => void invoke("open_easytier_repo")}
           />
         )}
 

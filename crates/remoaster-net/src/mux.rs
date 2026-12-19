@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -476,7 +477,7 @@ pub fn spawn_outbound_loop(
     remote_addr: Arc<Mutex<SocketAddr>>,
     channel: Arc<Mutex<EncryptedChannel>>,
 ) -> mpsc::UnboundedSender<AppMessage> {
-    spawn_outbound_loop_managed(session_id, sock, remote_addr, channel).0
+    spawn_outbound_loop_managed(session_id, sock, remote_addr, channel, None).0
 }
 
 pub(crate) fn spawn_outbound_loop_managed(
@@ -484,14 +485,23 @@ pub(crate) fn spawn_outbound_loop_managed(
     sock: Arc<MuxUdpSocket>,
     remote_addr: Arc<Mutex<SocketAddr>>,
     channel: Arc<Mutex<EncryptedChannel>>,
+    pacing_bitrate_kbps: Option<Arc<AtomicU32>>,
 ) -> (mpsc::UnboundedSender<AppMessage>, JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
     let mut shutdown_rx = sock.subscribe_shutdown();
     let handle = tokio::spawn(async move {
         let mut sched = PriorityScheduler::default();
+        let mut last_kbps = 0u32;
         loop {
             if *shutdown_rx.borrow() {
                 break;
+            }
+            if let Some(ref br) = pacing_bitrate_kbps {
+                let kbps = br.load(Ordering::Relaxed);
+                if kbps > 0 && kbps != last_kbps {
+                    sched.set_target_bitrate_kbps(kbps);
+                    last_kbps = kbps;
+                }
             }
             while let Ok(msg) = rx.try_recv() {
                 sched.enqueue(msg);

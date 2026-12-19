@@ -3,6 +3,8 @@
 /apps/remoaster-app/dist/
 /apps/remoaster-app/src-tauri/target/
 /apps/remoaster-app/src-tauri/gen/
+/apps/remoaster-app/src-tauri/resources/easytier/*.exe
+/apps/remoaster-app/src-tauri/resources/easytier/*.dll
 **/*.pdb
 *.log
 .DS_Store

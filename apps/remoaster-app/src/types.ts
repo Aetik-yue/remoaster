@@ -2,7 +2,7 @@ export type SeatId = "Seat1" | "Seat2" | "Seat3" | "Seat4";
 
 export type NatType = "Unknown" | "OpenInternet" | "Cone" | "Symmetric";
 
-export type NetPathKind = "Lan" | "VirtualLan" | "DirectIpv6" | "DirectIpv4" | "StunPunched";
+export type NetPathKind = "Lan" | "VirtualLan" | "DirectIpv6" | "DirectIpv4" | "StunPunched" | "Relay";
 
 export type QualityPreset = "P720Fps30" | "P720Fps60" | "P720Fps120" | "P1080Fps60";
 
@@ -215,5 +215,21 @@ export interface UpdateDownloadProgress {
   downloaded_bytes: number;
   total_bytes: number | null;
   percent: number | null;
+  message: string;
+}
+
+export interface RelayStatusSnapshot {
+  available: boolean;
+  enabled: boolean;
+  host_active: boolean;
+  host_message: string;
+  guest_active: boolean;
+  default_peers: string[];
+  custom_peers: string[];
+  active_peer_count: number;
+}
+
+export interface ConnectProgressEvent {
+  stage: string;
   message: string;
 }

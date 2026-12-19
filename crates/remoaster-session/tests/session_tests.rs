@@ -4,7 +4,7 @@ use std::time::Duration;
 use remoaster_proto::{GamepadState, SeatId, gamepad_bits};
 use remoaster_session::{
     AudioSourceConfig, CaptureSourceConfig, GuestJoinConfig, HostConfig, QualityPreset,
-    SessionEvent, start_guest_direct, start_host_session,
+    SessionEvent, start_guest_direct, start_guest_direct_with_options, start_host_session,
 };
 use tokio::sync::mpsc;
 
@@ -431,4 +431,82 @@ async fn quality_preset_720p30_streams_smoothly_at_30fps() {
         (25..=34).contains(&delta_frames),
         "expected ~30 fps for P720Fps30, got {delta_frames} frames in 1s"
     );
+}
+
+#[tokio::test]
+async fn relay_override_path_caps_host_bitrate_and_verifies_host_pubkey() {
+    let host = start_host_session(
+        HostConfig {
+            port: Some(0),
+            audio: AudioSourceConfig::Disabled,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            quality: QualityPreset::P720Fps60,
+            bitrate_kbps: 6_000,
+            host_occupies_p1: true,
+            enable_fec: true,
+            enable_aimd: true,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    // Wrong expected pubkey must fail immediately
+    let bad_pk = start_guest_direct_with_options(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "BadPk".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+        remoaster_net::PeerKeypair::generate().unwrap(),
+        Some([0xFF; 32]),
+        Some(remoaster_proto::NetPathKind::Relay),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(bad_pk.is_err());
+
+    // Matching pubkey with Relay path override succeeds and causes Host to classify peer as Relay
+    // and cap bitrate to <= 3200 kbps automatically.
+    let guest = start_guest_direct_with_options(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "RelayGuest".into(),
+            headless: true,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+        remoaster_net::PeerKeypair::generate().unwrap(),
+        Some(host.host_pubkey()),
+        Some(remoaster_proto::NetPathKind::Relay),
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("relay override join should succeed with matching pubkey");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.snapshot().current_bitrate_kbps > 3_200 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .expect("host should cap bitrate <= 3200 kbps when a Relay peer connects");
+
+    assert_eq!(guest.snapshot().path_kind, Some(remoaster_proto::NetPathKind::Relay));
+    let host_snap = host.snapshot();
+    assert!(
+        host_snap
+            .seats
+            .iter()
+            .any(|s| s.path_kind == Some(remoaster_proto::NetPathKind::Relay)),
+        "host seat snapshot should reflect Relay path"
+    );
+
+    guest.disconnect().await;
+    host.stop().await;
 }

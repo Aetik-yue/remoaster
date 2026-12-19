@@ -88,9 +88,18 @@ fn is_global_unicast_ipv6(v6: Ipv6Addr) -> bool {
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
         return false;
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     // Skip fe80::/10 link-local and fc00::/7 ULA
     if (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Skip deprecated transition addresses (Teredo 2001:0000::/32, 6to4 2002::/16)
+    if (seg0 == 0x2001 && segs[1] == 0x0000) || seg0 == 0x2002 {
+        return false;
+    }
+    // Skip documentation prefix 2001:db8::/32
+    if seg0 == 0x2001 && segs[1] == 0x0db8 {
         return false;
     }
     true
@@ -106,4 +115,94 @@ pub fn compute_punch_mac(room_salt: &[u8; 16], sender_pubkey: &[u8; 32], seq: u3
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
+}
+
+/// Derives deterministic, room-isolated EasyTier relay credentials from a `RM1:H:` token's
+/// `room_salt` and `host_pubkey` without changing the wire token format.
+pub fn derive_relay_credentials(room_salt: &[u8; 16], host_pubkey: &[u8; 32]) -> (String, String) {
+    let mut hasher = Blake2s256::new();
+    hasher.update(b"remoaster-et-relay-v1");
+    hasher.update(room_salt);
+    hasher.update(host_pubkey);
+    let digest = hasher.finalize();
+    let mut name = String::with_capacity(19);
+    name.push_str("rm-");
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut name, "{b:02x}");
+    }
+    let mut secret = String::with_capacity(32);
+    for b in &digest[8..24] {
+        use std::fmt::Write;
+        let _ = write!(&mut secret, "{b:02x}");
+    }
+    (name, secret)
+}
+
+/// Derives a collision-resistant EasyTier virtual IPv4 host octet in `2..=254` from a peer pubkey.
+pub fn derive_relay_guest_octet(guest_pubkey: &[u8; 32]) -> u8 {
+    let mut hasher = Blake2s256::new();
+    hasher.update(b"remoaster-et-ip-v1");
+    hasher.update(guest_pubkey);
+    let digest = hasher.finalize();
+    2 + (digest[0] % 253)
+}
+
+/// Returns the best non-loopback, non-fake-IP local IPv4 address for EasyTier no-tun subnet mapping.
+pub fn pick_primary_local_ipv4() -> Option<Ipv4Addr> {
+    let addrs = if_addrs::get_if_addrs().ok()?;
+    let mut scored: Vec<(u8, Ipv4Addr)> = Vec::new();
+    for iface in addrs {
+        let IpAddr::V4(v4) = iface.ip() else {
+            continue;
+        };
+        if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+            continue;
+        }
+        let o = v4.octets();
+        // Skip proxy TUN fake-ip range 198.18.0.0/15
+        if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+            continue;
+        }
+        let name = iface.name.to_ascii_lowercase();
+        let is_virtual = name.contains("vethernet")
+            || name.contains("tailscale")
+            || name.contains("zerotier")
+            || name.contains("radmin")
+            || name.contains("wireguard")
+            || name.contains("vmware")
+            || name.contains("virtualbox")
+            || name.contains("clash")
+            || name.contains("mihomo")
+            || name.contains("sing")
+            || name.contains("meta");
+        let score = if !is_virtual && v4.is_private() {
+            0
+        } else if !is_virtual {
+            1
+        } else if v4.is_private() {
+            2
+        } else {
+            3
+        };
+        scored.push((score, v4));
+    }
+    scored.sort_by_key(|(s, _)| *s);
+    scored.first().map(|(_, ip)| *ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_deprecated_and_non_global_ipv6_prefixes() {
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("2001:0::1".parse().unwrap())); // Teredo
+        assert!(!is_global_unicast_ipv6("2002:c0a8:101::1".parse().unwrap())); // 6to4
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap())); // Documentation
+        assert!(is_global_unicast_ipv6("240e:3b0:10:20::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2409:8900::1".parse().unwrap()));
+    }
 }

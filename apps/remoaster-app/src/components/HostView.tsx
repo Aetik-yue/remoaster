@@ -11,7 +11,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { NAT_LABEL, PATH_LABEL, QUALITY_PRESETS, SEAT_COLOR, SEAT_LABEL, SEAT_OPTIONS } from "../constants";
-import { EnvironmentDiagnostics, HostStatusSnapshot, QualityPreset, SeatId } from "../types";
+import { EnvironmentDiagnostics, HostStatusSnapshot, QualityPreset, RelayStatusSnapshot, SeatId } from "../types";
 import {
   HardwareSelect,
   HardwareSelectOption,
@@ -25,6 +25,7 @@ interface HostViewProps {
   diag: EnvironmentDiagnostics | null;
   busy: boolean;
   hostStatus: HostStatusSnapshot | null;
+  relayStatus: RelayStatusSnapshot | null;
 
   roomName: string;
   setRoomName: (v: string) => void;
@@ -73,6 +74,7 @@ export const HostView: React.FC<HostViewProps> = ({
   diag,
   busy,
   hostStatus,
+  relayStatus,
   roomName,
   setRoomName,
   hostPin,
@@ -372,15 +374,15 @@ export const HostView: React.FC<HostViewProps> = ({
               <div className="divider-h" />
 
               <RockerSwitch
-                title="关键帧 XOR FEC 抗丢包"
-                description="为关键帧与音频包补充轻量冗余，降低丢包花屏"
+                title="弱网抗丢包保护"
+                description="自动为关键帧、普通帧与声音补充容错冗余，跨省/热点不易花屏断音"
                 checked={enableFec}
                 onChange={setEnableFec}
               />
 
               <RockerSwitch
-                title="弱网动态码率自适应 (AIMD)"
-                description="网络拥塞或丢包升高时平滑降档，链路恢复后逐步回升"
+                title="弱网自动调节清晰度"
+                description="网络波动或走备用通道时自动平滑降码率，恢复后逐步变清晰"
                 checked={enableAimd}
                 onChange={setEnableAimd}
               />
@@ -467,113 +469,140 @@ export const HostView: React.FC<HostViewProps> = ({
           </div>
         )}
 
-        <div className="channel-grid">
-          <section className="surface-box">
-            <div className="surface-head">
-              <span className="surface-title">直连与局域网地址</span>
-              <span className="chip mono">端口 {hostStatus.listen_v4_port}</span>
-            </div>
-
-            <div className="addr-list">
-              {hostStatus.local_addrs.length === 0 ? (
-                <span className="field-hint">
-                  好友可通过局域网扫描自动发现，或连接 127.0.0.1:{hostStatus.listen_v4_port}
-                </span>
+        <section className="surface-box">
+          <div className="surface-head">
+            <div className="row" style={{ gap: 8 }}>
+              <span className="surface-title">分享房间给好友</span>
+              {relayStatus?.host_active ? (
+                <span className="chip green">备用通道已就绪</span>
+              ) : relayStatus?.enabled ? (
+                <span className="chip">{relayStatus.host_message || "正在准备备用通道…"}</span>
               ) : (
-                hostStatus.local_addrs.map((c, idx) => {
-                  const chipId = `addr-${idx}`;
-                  const isCopied = copiedId === chipId;
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      className="addr-btn"
-                      onClick={() => triggerCopyFeedback(chipId, c.addr, `${c.kind} 地址`)}
-                      title="点击复制该地址"
-                    >
-                      {isCopied ? (
-                        <Check size={12} color="var(--green)" />
-                      ) : (
-                        <ClipboardCopy size={12} color="var(--text-secondary)" />
-                      )}
-                      <span className="addr-kind">{c.kind}</span>
-                      <span>{isCopied ? "已复制" : c.addr}</span>
-                    </button>
-                  );
-                })
+                <span className="chip">仅直连模式</span>
               )}
             </div>
-          </section>
 
-          <section className="surface-box">
-            <div className="surface-head">
-              <span className="surface-title">跨网 STUN 口令打洞</span>
-              {hostStatus.nat_type && <span className="chip">{NAT_LABEL[hostStatus.nat_type]}</span>}
-            </div>
-
-            <div className="row">
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy}
-                onClick={onCreateInvite}
-              >
-                生成并复制邀请码
-              </button>
-
-              {hostStatus.invite_token && (
+            <div className="row" style={{ gap: 8 }}>
+              {hostStatus.invite_token ? (
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  className="btn btn-primary btn-sm"
                   onClick={() =>
-                    triggerCopyFeedback("invite", hostStatus.invite_token!, "RM1:H: 邀请码")
+                    triggerCopyFeedback("invite", hostStatus.invite_token!, "房间口令")
                   }
                 >
                   {copiedId === "invite" ? (
-                    <Check size={13} color="var(--green)" />
+                    <Check size={13} />
                   ) : (
                     <ClipboardCopy size={13} />
                   )}
-                  {copiedId === "invite" ? "已复制" : "再复制"}
+                  {copiedId === "invite" ? "已复制房间口令" : "一键复制房间口令"}
                 </button>
-              )}
-            </div>
+              ) : null}
 
-            {hostStatus.invite_token && (
-              <input
-                type="text"
-                className="hw-input mono"
-                readOnly
-                value={hostStatus.invite_token}
-                onClick={(e) => e.currentTarget.select()}
-                title="点击全选邀请码"
-              />
-            )}
-
-            <div className="row-nowrap">
-              <input
-                type="text"
-                className="hw-input mono flex-1"
-                placeholder="粘贴好友发回的 RM1:G:... 回执码"
-                value={answerInput}
-                onChange={(e) => setAnswerInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && answerInput.trim() && !busy) {
-                    onAcceptAnswer();
-                  }
-                }}
-              />
               <button
                 type="button"
-                className="btn btn-active"
-                disabled={busy || !answerInput.trim()}
-                onClick={onAcceptAnswer}
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={onCreateInvite}
               >
-                导入打洞
+                {hostStatus.invite_token ? "刷新口令" : "生成房间口令"}
               </button>
             </div>
-          </section>
-        </div>
+          </div>
+
+          {hostStatus.invite_token ? (
+            <input
+              type="text"
+              className="hw-input mono"
+              readOnly
+              value={hostStatus.invite_token}
+              onClick={(e) => e.currentTarget.select()}
+              title="点击全选房间口令"
+            />
+          ) : (
+            <span className="field-hint">正在自动生成房间口令，请稍候…</span>
+          )}
+
+          <span className="field-hint">
+            把房间口令发给好友，对方粘贴后点击「一键加入房间」即可；遇手机热点或跨省限制会自动走内置备用通道，无需安装其他软件。
+          </span>
+        </section>
+
+        <details className="advanced-fold">
+          <summary>高级连接方式（局域网直连地址 / 纯 P2P 回执码打洞）</summary>
+          <div className="channel-grid" style={{ marginTop: 12 }}>
+            <section className="surface-box">
+              <div className="surface-head">
+                <span className="surface-title">直连与局域网地址</span>
+                <span className="chip mono">端口 {hostStatus.listen_v4_port}</span>
+              </div>
+
+              <div className="addr-list">
+                {hostStatus.local_addrs.length === 0 ? (
+                  <span className="field-hint">
+                    好友可通过局域网扫描自动发现，或连接 127.0.0.1:{hostStatus.listen_v4_port}
+                  </span>
+                ) : (
+                  hostStatus.local_addrs.map((c, idx) => {
+                    const chipId = `addr-${idx}`;
+                    const isCopied = copiedId === chipId;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="addr-btn"
+                        onClick={() => triggerCopyFeedback(chipId, c.addr, `${c.kind} 地址`)}
+                        title="点击复制该地址"
+                      >
+                        {isCopied ? (
+                          <Check size={12} color="var(--green)" />
+                        ) : (
+                          <ClipboardCopy size={12} color="var(--text-secondary)" />
+                        )}
+                        <span className="addr-kind">{c.kind}</span>
+                        <span>{isCopied ? "已复制" : c.addr}</span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            <section className="surface-box">
+              <div className="surface-head">
+                <span className="surface-title">纯 P2P 回执打洞（RM1:G:）</span>
+                {hostStatus.nat_type && <span className="chip">{NAT_LABEL[hostStatus.nat_type]}</span>}
+              </div>
+
+              <div className="row-nowrap">
+                <input
+                  type="text"
+                  className="hw-input mono flex-1"
+                  placeholder="粘贴好友发回的 RM1:G:... 回执码"
+                  value={answerInput}
+                  onChange={(e) => setAnswerInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && answerInput.trim() && !busy) {
+                      onAcceptAnswer();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-active"
+                  disabled={busy || !answerInput.trim()}
+                  onClick={onAcceptAnswer}
+                >
+                  导入打洞
+                </button>
+              </div>
+              <span className="field-hint">
+                仅当双方不想经过任何中继节点且网络允许打洞时使用。
+              </span>
+            </section>
+          </div>
+        </details>
 
         <div className="seats-header">
           <h2 className="section-heading">玩家席位 (P1–P4)</h2>

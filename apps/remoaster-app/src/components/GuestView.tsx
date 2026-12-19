@@ -10,9 +10,11 @@ import {
 } from "lucide-react";
 import { NAT_LABEL, PATH_LABEL, SEAT_COLOR, SEAT_LABEL } from "../constants";
 import {
+  ConnectProgressEvent,
   EnvironmentDiagnostics,
   GuestStatusSnapshot,
   LanRoomInfo,
+  RelayStatusSnapshot,
   StunJoinPrepResult,
 } from "../types";
 import { HardwareSelect, HardwareSelectOption, PinInput, SegmentedDeck } from "./HardwareControls";
@@ -21,6 +23,8 @@ interface GuestViewProps {
   diag: EnvironmentDiagnostics | null;
   busy: boolean;
   guestStatus: GuestStatusSnapshot | null;
+  relayStatus: RelayStatusSnapshot | null;
+  connectProgress: ConnectProgressEvent | null;
 
   guestNickname: string;
   setGuestNickname: (v: string) => void;
@@ -42,6 +46,7 @@ interface GuestViewProps {
 
   onScanLan: () => void;
   onJoinDirect: (targetAddr?: string) => void;
+  onJoinSmart: (rawInvite?: string) => void;
   onPrepareStun: () => void;
   onConnectStun: () => void;
   onDisconnect: () => void;
@@ -56,6 +61,8 @@ export const GuestView: React.FC<GuestViewProps> = ({
   diag,
   busy,
   guestStatus,
+  relayStatus,
+  connectProgress,
   guestNickname,
   setGuestNickname,
   guestPin,
@@ -73,6 +80,7 @@ export const GuestView: React.FC<GuestViewProps> = ({
   stunPrep,
   onScanLan,
   onJoinDirect,
+  onJoinSmart,
   onPrepareStun,
   onConnectStun,
   onDisconnect,
@@ -125,6 +133,14 @@ export const GuestView: React.FC<GuestViewProps> = ({
               <Unplug size={14} /> 断开联机
             </button>
           </div>
+
+          {guestStatus.path_kind === "Relay" && (
+            <div className="alert-strip">
+              <span className="alert-strip-msg">
+                当前网络限制较严，已通过内置备用加速通道连接（自动开启流畅省流模式，无需安装任何软件）。
+              </span>
+            </div>
+          )}
 
           <div className="telemetry-strip">
             <div className="telemetry-cell">
@@ -358,10 +374,10 @@ export const GuestView: React.FC<GuestViewProps> = ({
         </section>
 
         <section className="workbench-col with-divider">
-          <h2 className="section-heading">跨网口令打洞</h2>
+          <h2 className="section-heading">粘贴房间口令一键加入</h2>
 
           <div className="field">
-            <label className="field-label">第一步：粘贴房主发来的 RM1:H: 邀请码</label>
+            <label className="field-label">粘贴房主发来的房间口令（RM1:H:...）</label>
             <textarea
               className="hw-textarea mono"
               rows={3}
@@ -374,79 +390,110 @@ export const GuestView: React.FC<GuestViewProps> = ({
           <div>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-primary btn-lg"
+              style={{ width: "100%" }}
               disabled={busy || !hostTokenInput.trim()}
-              onClick={onPrepareStun}
+              onClick={() => onJoinSmart()}
             >
-              解析并生成 RM1:G 回执码
+              {busy ? "正在智能连接…" : "一键加入房间"}
             </button>
           </div>
 
-          {stunPrep ? (
-            <div className="surface-box">
-              <div className="row">
-                <span className="chip">房主：{NAT_LABEL[stunPrep.host_nat_type]}</span>
-                <span className="chip">本机：{NAT_LABEL[stunPrep.guest_nat_type]}</span>
-              </div>
-
-              {stunPrep.both_symmetric_warning ? (
-                <div className="alert-strip warn">
-                  <span className="alert-strip-msg">
-                    <AlertTriangle size={14} />
-                    双方均为 IPv4 对称型 NAT 且无可用 IPv6，纯 STUN 直穿几乎不可达；建议关闭代理软件 TUN 模式，或使用 Tailscale / ZeroTier / EasyTier 虚拟局域网直连。
-                  </span>
-                </div>
-              ) : (stunPrep.host_nat_type === "Symmetric" ||
-                  stunPrep.guest_nat_type === "Symmetric") && (
-                <div className="alert-strip">
-                  <span className="alert-strip-msg">
-                    <AlertTriangle size={14} />
-                    检测到一方为对称型 NAT：请关闭代理软件 TUN/UDP 代理；若连接超时，可让「锥形 NAT」一方开房，或使用虚拟局域网直连。
-                  </span>
-                </div>
-              )}
-
-              <div className="field">
-                <label className="field-label">第二步：把回执码发给房主导入，然后发起连接</label>
-                <input
-                  type="text"
-                  className="hw-input mono"
-                  readOnly
-                  value={stunPrep.answer_token}
-                  onClick={(e) => e.currentTarget.select()}
-                />
-              </div>
-
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => handleCopyAnswer(stunPrep.answer_token)}
-                >
-                  {copiedAnswer ? (
-                    <Check size={13} color="var(--green)" />
-                  ) : (
-                    <ClipboardCopy size={13} />
-                  )}
-                  {copiedAnswer ? "已复制回执码" : "复制回执码"}
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-active flex-1"
-                  disabled={busy}
-                  onClick={onConnectStun}
-                >
-                  房主已导入，开始打洞连接
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="field-hint" style={{ lineHeight: 1.65 }}>
-              房主生成 <code>RM1:H:</code> 邀请码发给你后，粘贴到上方即可自动诊断双方 NAT 类型并生成{" "}
-              <code>RM1:G:</code> 回执码。等房主导入回执后点击连接，即可并发打洞。
+          {busy && connectProgress && (
+            <div className="alert-strip">
+              <span className="alert-strip-msg">
+                <RefreshCw size={14} className="spin-slow" />
+                {connectProgress.message}
+              </span>
             </div>
           )}
+
+          <div className="field-hint" style={{ lineHeight: 1.65 }}>
+            {relayStatus?.enabled && relayStatus?.available
+              ? "优先尝试最快直连；若遇到手机热点或跨省网络限制，会自动切换内置免驱动备用通道，无需下载安装任何穿透软件。"
+              : "当前备用加速通道未启用或缺少组件；可在左侧「设置」中开启后免口令直连热点。"}
+          </div>
+
+          <details className="advanced-fold">
+            <summary>高级：纯 P2P 回执码打洞（不经过中继）</summary>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !hostTokenInput.trim()}
+                  onClick={onPrepareStun}
+                >
+                  解析并生成 RM1:G 回执码
+                </button>
+              </div>
+
+              {stunPrep ? (
+                <div className="surface-box">
+                  <div className="row">
+                    <span className="chip">房主：{NAT_LABEL[stunPrep.host_nat_type]}</span>
+                    <span className="chip">本机：{NAT_LABEL[stunPrep.guest_nat_type]}</span>
+                  </div>
+
+                  {stunPrep.both_symmetric_warning ? (
+                    <div className="alert-strip warn">
+                      <span className="alert-strip-msg">
+                        <AlertTriangle size={14} />
+                        检测到双方网络限制较严（双对称型 NAT 且无可用 IPv6），纯直连大概率超时，建议直接点击上方「一键加入房间」自动走内置备用通道。
+                      </span>
+                    </div>
+                  ) : (stunPrep.host_nat_type === "Symmetric" ||
+                      stunPrep.guest_nat_type === "Symmetric") && (
+                    <div className="alert-strip">
+                      <span className="alert-strip-msg">
+                        <AlertTriangle size={14} />
+                        检测到一方网络限制较严；若纯直连超时，直接点击上方「一键加入房间」即可自动走备用通道。
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="field">
+                    <label className="field-label">第二步：把回执码发给房主导入，然后发起连接</label>
+                    <input
+                      type="text"
+                      className="hw-input mono"
+                      readOnly
+                      value={stunPrep.answer_token}
+                      onClick={(e) => e.currentTarget.select()}
+                    />
+                  </div>
+
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => handleCopyAnswer(stunPrep.answer_token)}
+                    >
+                      {copiedAnswer ? (
+                        <Check size={13} color="var(--green)" />
+                      ) : (
+                        <ClipboardCopy size={13} />
+                      )}
+                      {copiedAnswer ? "已复制回执码" : "复制回执码"}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-active flex-1"
+                      disabled={busy}
+                      onClick={onConnectStun}
+                    >
+                      房主已导入，开始打洞连接
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="field-hint" style={{ lineHeight: 1.6 }}>
+                  仅适合不想经过中继节点、且双方网络允许 UDP 打洞的进阶玩家。普通用户请直接点击上方「一键加入房间」。
+                </div>
+              )}
+            </div>
+          </details>
         </section>
       </div>
     </div>

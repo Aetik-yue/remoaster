@@ -18,7 +18,8 @@ use crate::mux::{
     MuxReaderGuard, MuxUdpSocket, classify_socket_addr, now_micros, spawn_outbound_loop_managed,
 };
 
-const GUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const GUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+const HELLO_RACE_GRACE: Duration = Duration::from_millis(120);
 const PING_INTERVAL: Duration = Duration::from_millis(500);
 const IDENTITY_CACHE_TTL: Duration = Duration::from_secs(600);
 const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -293,6 +294,8 @@ pub async fn connect_guest_direct(
         Some(lease),
         target_addrs,
         None,
+        None,
+        None,
         nickname,
         pin,
         timeout,
@@ -307,6 +310,27 @@ pub async fn connect_guest_direct_with_keypair(
     timeout: Duration,
     keypair: PeerKeypair,
 ) -> Result<(GuestNetHandle, mpsc::UnboundedReceiver<GuestNetEvent>), NetError> {
+    connect_guest_direct_with_options(
+        target_addrs,
+        nickname,
+        pin,
+        timeout,
+        keypair,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn connect_guest_direct_with_options(
+    target_addrs: Vec<SocketAddr>,
+    nickname: String,
+    pin: Option<String>,
+    timeout: Duration,
+    keypair: PeerKeypair,
+    expected_host_pubkey: Option<[u8; 32]>,
+    path_kind_override: Option<NetPathKind>,
+) -> Result<(GuestNetHandle, mpsc::UnboundedReceiver<GuestNetEvent>), NetError> {
     let sock = Arc::new(MuxUdpSocket::bind(0)?);
     let (pkt_tx, pkt_rx) = mpsc::channel::<(SocketAddr, WirePacket)>(2048);
     let reader_guard = sock.spawn_reader(pkt_tx);
@@ -318,6 +342,8 @@ pub async fn connect_guest_direct_with_keypair(
         None,
         target_addrs,
         None,
+        expected_host_pubkey,
+        path_kind_override,
         nickname,
         pin,
         timeout,
@@ -350,11 +376,24 @@ pub async fn connect_guest_with_prepared(
         None,
         addrs,
         Some(host_token),
+        None,
+        None,
         nickname,
         pin,
         timeout,
     )
     .await
+}
+
+fn path_priority(kind: NetPathKind) -> u8 {
+    match kind {
+        NetPathKind::Lan => 0,
+        NetPathKind::VirtualLan => 1,
+        NetPathKind::DirectIpv6 => 2,
+        NetPathKind::DirectIpv4 => 3,
+        NetPathKind::StunPunched => 4,
+        NetPathKind::Relay => 5,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +405,8 @@ async fn run_guest_connect(
     identity_lease: Option<Arc<()>>,
     candidate_addrs: Vec<SocketAddr>,
     host_token: Option<ConnectToken>,
+    expected_host_pubkey: Option<[u8; 32]>,
+    path_kind_override: Option<NetPathKind>,
     nickname: String,
     pin: Option<String>,
     timeout: Duration,
@@ -400,14 +441,25 @@ async fn run_guest_connect(
     let mut probe_interval = tokio::time::interval(Duration::from_millis(80));
     let mut punch_seq: u32 = 0;
 
-    // Phase A: Probe candidates and await HelloAck
+    // Phase A: Probe candidates and race HelloAcks briefly so higher-priority paths
+    // (LAN / VirtualLAN / Direct IPv6) beat slower STUN-punched replies.
     let mut punched_addrs: Vec<SocketAddr> = Vec::new();
+    let mut best_ack: Option<(SocketAddr, u32, [u8; 16], String, AuthMode, u8)> = None;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
     let (chosen_addr, assigned_session_id, host_nonce, room_name, accepted_auth) = loop {
+        let effective_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                if let Some((addr, sid, hn, rn, am, _)) = best_ack.take() {
+                    break (addr, sid, hn, rn, am);
+                }
                 return Err(NetError::Timeout);
             }
             _ = probe_interval.tick() => {
+                if best_ack.is_some() {
+                    continue;
+                }
                 if let Some(ref tok) = host_token {
                     punch_seq = punch_seq.wrapping_add(1);
                     let mac = compute_punch_mac(&tok.room_salt, &keypair.public, punch_seq);
@@ -483,7 +535,35 @@ async fn run_guest_connect(
                         room_name,
                         assigned_session_id,
                     } => {
-                        break (src, assigned_session_id, host_nonce, room_name, accepted_auth);
+                        let is_stun = host_token.as_ref().is_some_and(|t| {
+                            t.candidates
+                                .iter()
+                                .any(|c| c.addr == src && c.kind == CandidateKind::StunMapped)
+                        }) || punched_addrs.contains(&src);
+                        let kind = path_kind_override
+                            .unwrap_or_else(|| classify_socket_addr(src, is_stun));
+                        let prio = path_priority(kind);
+                        if prio == 0 || candidate_addrs.len() <= 1 || path_kind_override.is_some() {
+                            break (src, assigned_session_id, host_nonce, room_name, accepted_auth);
+                        }
+                        if best_ack.as_ref().is_none_or(|b| prio < b.5) {
+                            best_ack = Some((
+                                src,
+                                assigned_session_id,
+                                host_nonce,
+                                room_name,
+                                accepted_auth,
+                                prio,
+                            ));
+                        }
+                        if prio <= 2 {
+                            // LAN / VirtualLAN / Direct IPv6 arrived — lock immediately
+                            let (addr, sid, hn, rn, am, _) = best_ack.take().unwrap();
+                            break (addr, sid, hn, rn, am);
+                        }
+                        if grace_deadline.is_none() {
+                            grace_deadline = Some(tokio::time::Instant::now() + HELLO_RACE_GRACE);
+                        }
                     }
                     _ => {}
                 }
@@ -564,8 +644,12 @@ async fn run_guest_connect(
                         }
                         if hs_val.is_handshake_finished() {
                             let chan = EncryptedChannel::from_handshake(hs_val)?;
-                            if let Some(ref tok) = host_token
-                                && chan.remote_pubkey() != tok.pubkey {
+                            let required_pk = host_token
+                                .as_ref()
+                                .map(|t| t.pubkey)
+                                .or(expected_host_pubkey);
+                            if let Some(expected_pk) = required_pk
+                                && chan.remote_pubkey() != expected_pk {
                                     return Err(NetError::PubkeyMismatch);
                                 }
                             completed_chan = Some(chan);
@@ -597,7 +681,7 @@ async fn run_guest_connect(
         .as_ref()
         .is_some_and(|t| t.candidates.iter().any(|c| c.addr == chosen_addr && c.kind == CandidateKind::StunMapped))
         || punched_addrs.contains(&chosen_addr);
-    let path_kind = classify_socket_addr(chosen_addr, from_punch);
+    let path_kind = path_kind_override.unwrap_or_else(|| classify_socket_addr(chosen_addr, from_punch));
 
     let remote_addr_arc = Arc::new(Mutex::new(chosen_addr));
     let chan_arc = Arc::new(Mutex::new(channel));
@@ -606,6 +690,7 @@ async fn run_guest_connect(
         Arc::clone(&sock),
         Arc::clone(&remote_addr_arc),
         Arc::clone(&chan_arc),
+        None,
     );
 
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
@@ -646,7 +731,7 @@ async fn run_guest_connect(
                 _ = ping_interval.tick() => {
                     if last_rx.elapsed() > GUEST_IDLE_TIMEOUT {
                         let _ = evt_tx.send(GuestNetEvent::Disconnected {
-                            reason: "host timed out (>5s)".into(),
+                            reason: "host timed out (>6s)".into(),
                         });
                         break;
                     }
