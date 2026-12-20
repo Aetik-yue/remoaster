@@ -52,6 +52,16 @@ export interface CandidateAddr {
   addr: string;
 }
 
+export interface AnnotatedLocalAddr {
+  addr: string;
+  kind: "Lan" | "VirtualLan" | "PublicIpv6" | "StunMapped" | "Direct";
+  interface_name: string;
+  label: string;
+  hint: string;
+  recommended: boolean;
+  is_virtual_noise: boolean;
+}
+
 export interface EnvironmentDiagnostics {
   vigem: VigemDriverStatus;
   encoder: EncoderInfo | null;
@@ -106,6 +116,7 @@ export interface HostStatusSnapshot {
   listen_v4_port: number;
   listen_v6_port: number | null;
   local_addrs: CandidateAddr[];
+  annotated_addrs?: AnnotatedLocalAddr[];
   requires_pin: boolean;
   encoder: EncoderInfo | null;
   vigem: VigemDriverStatus;

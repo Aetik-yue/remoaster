@@ -107,7 +107,7 @@ export default function App() {
   const [connectProgress, setConnectProgress] = useState<ConnectProgressEvent | null>(null);
 
   // App update state
-  const [appVersion, setAppVersion] = useState("0.1.6");
+  const [appVersion, setAppVersion] = useState("0.1.7");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -642,9 +642,12 @@ export default function App() {
     setBusy(true);
     try {
       await invoke("guest_disconnect");
+    } catch (e) {
+      setBanner({ kind: "error", text: `断开连接异常: ${String(e)}` });
+    } finally {
       setGuestStatus(null);
       setStunPrep(null);
-    } finally {
+      setConnectProgress(null);
       setBusy(false);
     }
   };
@@ -716,6 +719,7 @@ export default function App() {
         guestStatus={guestStatus}
         appVersion={appVersion}
         hasUpdate={Boolean(updateInfo?.has_update)}
+        busy={busy}
         onPanicRevoke={() => void invoke("host_panic_revoke")}
         onDisconnectGuest={() => void handleDisconnectGuest()}
       />

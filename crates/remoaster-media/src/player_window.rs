@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,26 +34,29 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_O,
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RegisterRawInputDevices, RIM_TYPEMOUSE,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ClipCursor, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
     GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, HMENU, IDC_ARROW,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowCursor, ShowWindow, TranslateMessage,
-    WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    IsWindow, LoadCursorW, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowCursor, ShowWindow,
+    TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, w};
 
@@ -103,6 +106,8 @@ pub struct MediaGuestPlayer {
     frame_pending: Arc<AtomicBool>,
     event_rx: Receiver<PlayerWindowEvent>,
     stop: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
+    exited: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -129,12 +134,16 @@ impl MediaGuestPlayer {
         let (event_tx, event_rx) = unbounded();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let exited = Arc::new(AtomicBool::new(false));
 
         let dev_bg = device.clone();
         let ctx_bg = context.clone();
         let shared_bg = Arc::clone(&shared);
         let pending_bg = Arc::clone(&frame_pending);
         let stop_bg = Arc::clone(&stop);
+        let tid_bg = Arc::clone(&thread_id);
+        let exited_bg = Arc::clone(&exited);
 
         let thread = std::thread::spawn(move || {
             run_player_window_thread(
@@ -148,6 +157,8 @@ impl MediaGuestPlayer {
                 event_tx,
                 ready_tx,
                 stop_bg,
+                tid_bg,
+                exited_bg,
             );
         });
 
@@ -159,6 +170,8 @@ impl MediaGuestPlayer {
                 frame_pending,
                 event_rx,
                 stop,
+                thread_id,
+                exited,
                 thread: Some(thread),
             }),
             Ok(Err(msg)) => Err(MediaError::CaptureNotFound(msg)),
@@ -215,21 +228,54 @@ impl MediaGuestPlayer {
         }
     }
 
-    pub fn close(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    /// Signals the player window message loop to exit without blocking the caller.
+    pub fn request_close(&self) {
+        self.stop.store(true, Ordering::Release);
         let hwnd_raw = self.shared.lock().hwnd_raw;
+        let mut posted = false;
         if hwnd_raw != 0 {
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                posted = PostMessageW(
                     Some(HWND(hwnd_raw as _)),
                     WM_USER_SHUTDOWN,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+                .is_ok();
             }
         }
+        if !posted {
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.request_close();
         if let Some(h) = self.thread.take() {
-            let _ = h.join();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut next_nudge = Instant::now() + Duration::from_millis(60);
+            while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                if Instant::now() >= next_nudge {
+                    self.request_close();
+                    let tid = self.thread_id.load(Ordering::Acquire);
+                    if tid != 0 {
+                        unsafe {
+                            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    next_nudge = Instant::now() + Duration::from_millis(120);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
+            // If a display driver hung indefinitely inside Present/DXGI, detach instead of freezing the UI.
         }
     }
 }
@@ -249,14 +295,15 @@ struct CachedHudTarget {
 
 struct WindowCtx {
     hwnd: HWND,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
+    // Drop dependent D2D / video processor / staging resources BEFORE swapchain & D3D11 device.
+    hud_targets: Vec<CachedHudTarget>,
     processor: Option<GpuVideoProcessor>,
     staging_upload: Option<(ID3D11Texture2D, ID3D11Texture2D, u32, u32)>,
-    d2d_factory: Option<ID2D1Factory>,
     dwrite_format: Option<IDWriteTextFormat>,
-    hud_targets: Vec<CachedHudTarget>,
+    d2d_factory: Option<ID2D1Factory>,
+    swapchain: IDXGISwapChain1,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
     last_title_update: Instant,
     shared: Arc<Mutex<SharedPlayerState>>,
     frame_pending: Arc<AtomicBool>,
@@ -600,6 +647,14 @@ impl WindowCtx {
     }
 }
 
+struct ExitFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ExitFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_player_window_thread(
     title: String,
@@ -612,8 +667,25 @@ fn run_player_window_thread(
     event_tx: Sender<PlayerWindowEvent>,
     ready_tx: crossbeam_channel::Sender<Result<(), String>>,
     stop: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
+    exited: Arc<AtomicBool>,
 ) {
+    let _exit_guard = ExitFlagGuard(exited);
     unsafe {
+        thread_id.store(GetCurrentThreadId(), Ordering::Release);
+        let com_inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        struct ComUninitGuard(bool);
+        impl Drop for ComUninitGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComUninitGuard(com_inited);
+
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("RemoasterPlayerWindowClass");
         let wc = WNDCLASSW {
@@ -659,15 +731,18 @@ fn run_player_window_thread(
         let dxgi_dev: IDXGIDevice = match device.cast() {
             Ok(d) => d,
             Err(e) => {
+                let _ = DestroyWindow(hwnd);
                 let _ = ready_tx.send(Err(e.to_string()));
                 return;
             }
         };
         let Ok(adapter) = dxgi_dev.GetAdapter() else {
+            let _ = DestroyWindow(hwnd);
             let _ = ready_tx.send(Err("GetAdapter failed".into()));
             return;
         };
         let Ok(factory) = adapter.GetParent::<IDXGIFactory2>() else {
+            let _ = DestroyWindow(hwnd);
             let _ = ready_tx.send(Err("GetParent IDXGIFactory2 failed".into()));
             return;
         };
@@ -693,6 +768,7 @@ fn run_player_window_thread(
         let swapchain = match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
             Ok(sc) => sc,
             Err(e) => {
+                let _ = DestroyWindow(hwnd);
                 let _ = ready_tx.send(Err(format!("CreateSwapChainForHwnd failed: {e}")));
                 return;
             }
@@ -756,23 +832,47 @@ fn run_player_window_thread(
         // Event-driven GetMessageW loop: wakes in microseconds on WM_USER_NEW_FRAME / input
         // without polling sleeps (which quantize to 15.6 ms on default Windows timer resolution).
         let mut msg = MSG::default();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             let ret = GetMessageW(&mut msg, None, 0, 0).0;
             if ret <= 0 {
-                stop.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Release);
                 break;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        // Cleanup
-        let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if raw != 0 {
-            let mut boxed = Box::from_raw(raw as *mut WindowCtx);
-            boxed.set_pointer_lock(false);
+        // Cleanup in deterministic order:
+        // 1. Stop other threads from posting to hwnd and drop any pending frame texture.
+        {
+            let mut st = shared.lock();
+            st.hwnd_raw = 0;
+            st.latest_frame = None;
         }
-        shared.lock().hwnd_raw = 0;
+        // 2. Unregister raw mouse sink so it never lingers on a dead HWND.
+        let remove_rid = [RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND::default(),
+        }];
+        let _ = RegisterRawInputDevices(&remove_rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        // 3. Detach WindowCtx from HWND before DestroyWindow so wnd_proc never aliases ctx.
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        // 4. Reclaim & drop WindowCtx (releasing D2D targets, VideoProcessor, SwapChain while HWND is valid).
+        {
+            let mut boxed = Box::from_raw(ctx_ptr);
+            boxed.set_pointer_lock(false);
+            boxed.hud_targets.clear();
+            boxed.processor = None;
+            boxed.staging_upload = None;
+        }
+        // 5. Destroy the native window explicitly on every exit path.
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
         let _ = event_tx.send(PlayerWindowEvent::Closed);
     }
 }
@@ -801,12 +901,12 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_USER_SHUTDOWN => {
                 ctx.set_pointer_lock(false);
-                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             WM_CLOSE => {
                 ctx.set_pointer_lock(false);
-                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             WM_DESTROY => {

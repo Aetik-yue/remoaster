@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from "react";
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   Keyboard,
   Mouse,
@@ -11,7 +13,14 @@ import {
   VolumeX,
 } from "lucide-react";
 import { NAT_LABEL, PATH_LABEL, QUALITY_PRESETS, SEAT_COLOR, SEAT_LABEL, SEAT_OPTIONS } from "../constants";
-import { EnvironmentDiagnostics, HostStatusSnapshot, QualityPreset, RelayStatusSnapshot, SeatId } from "../types";
+import {
+  AnnotatedLocalAddr,
+  EnvironmentDiagnostics,
+  HostStatusSnapshot,
+  QualityPreset,
+  RelayStatusSnapshot,
+  SeatId,
+} from "../types";
 import {
   HardwareSelect,
   HardwareSelectOption,
@@ -115,6 +124,7 @@ export const HostView: React.FC<HostViewProps> = ({
   onKickGuest,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showHiddenAddrs, setShowHiddenAddrs] = useState(false);
 
   const triggerCopyFeedback = (id: string, text: string, label: string) => {
     onCopyText(text, label);
@@ -538,35 +548,137 @@ export const HostView: React.FC<HostViewProps> = ({
                 <span className="chip mono">端口 {hostStatus.listen_v4_port}</span>
               </div>
 
-              <div className="addr-list">
-                {hostStatus.local_addrs.length === 0 ? (
-                  <span className="field-hint">
-                    好友可通过局域网扫描自动发现，或连接 127.0.0.1:{hostStatus.listen_v4_port}
-                  </span>
-                ) : (
-                  hostStatus.local_addrs.map((c, idx) => {
-                    const chipId = `addr-${idx}`;
-                    const isCopied = copiedId === chipId;
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        className="addr-btn"
-                        onClick={() => triggerCopyFeedback(chipId, c.addr, `${c.kind} 地址`)}
-                        title="点击复制该地址"
-                      >
-                        {isCopied ? (
-                          <Check size={12} color="var(--green)" />
-                        ) : (
-                          <ClipboardCopy size={12} color="var(--text-secondary)" />
+              <span className="field-hint" style={{ lineHeight: 1.55 }}>
+                同路由器或同宿舍优先复制带「推荐」标签的地址；异地好友直接复制上方「房间口令」最省心。
+              </span>
+
+              {(() => {
+                const fallbackAnnotated: AnnotatedLocalAddr[] = hostStatus.local_addrs.map((c, i) => {
+                  const fallbackMeta: Record<
+                    AnnotatedLocalAddr["kind"],
+                    { label: string; hint: string; noise: boolean }
+                  > = {
+                    Lan: {
+                      label: "局域网地址",
+                      hint: "同路由器或同局域网好友可直接输入此地址连接，延迟最低",
+                      noise: false,
+                    },
+                    VirtualLan: {
+                      label: "虚拟局域网",
+                      hint: "双方处于同一虚拟组网（如 Tailscale / ZeroTier）时可用",
+                      noise: false,
+                    },
+                    PublicIpv6: {
+                      label: "公网 IPv6",
+                      hint: "双方均有公网 IPv6 时可异地直连（部分校园网可能屏蔽入站）",
+                      noise: false,
+                    },
+                    Direct: {
+                      label: "公网 IPv4",
+                      hint: "路由器已放行端口时，异地好友可直接连入",
+                      noise: false,
+                    },
+                    StunMapped: {
+                      label: "STUN 公网映射",
+                      hint: "供房间口令与 P2P 打洞自动使用，通常无需手动复制给好友",
+                      noise: true,
+                    },
+                  };
+                  const m = fallbackMeta[c.kind];
+                  return {
+                    addr: c.addr,
+                    kind: c.kind,
+                    interface_name: "",
+                    label: m.label,
+                    hint: m.hint,
+                    recommended: i === 0 && c.kind === "Lan",
+                    is_virtual_noise: m.noise,
+                  };
+                });
+
+                const allAddrs =
+                  hostStatus.annotated_addrs && hostStatus.annotated_addrs.length > 0
+                    ? hostStatus.annotated_addrs
+                    : fallbackAnnotated;
+                const usefulAddrs = allAddrs.filter((a) => !a.is_virtual_noise);
+                const hiddenAddrs = allAddrs.filter((a) => a.is_virtual_noise);
+
+                const renderAddrCard = (item: AnnotatedLocalAddr, keyPrefix: string, idx: number) => {
+                  const chipId = `${keyPrefix}-${idx}`;
+                  const isCopied = copiedId === chipId;
+                  return (
+                    <button
+                      key={chipId}
+                      type="button"
+                      className={`addr-item ${item.recommended ? "recommended" : ""} ${
+                        item.is_virtual_noise ? "noise" : ""
+                      }`}
+                      onClick={() => triggerCopyFeedback(chipId, item.addr, `${item.label}地址`)}
+                      title="点击复制该地址"
+                    >
+                      <div className="addr-item-top">
+                        <div className="addr-item-tags">
+                          {item.recommended && <span className="chip green">推荐</span>}
+                          <span className="addr-item-label">{item.label}</span>
+                          {item.interface_name && (
+                            <span className="addr-item-iface" title={item.interface_name}>
+                              {item.interface_name}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`addr-item-copy ${isCopied ? "copied" : ""}`}>
+                          {isCopied ? <Check size={12} /> : <ClipboardCopy size={12} />}
+                          {isCopied ? "已复制" : "复制"}
+                        </span>
+                      </div>
+                      <div className="addr-item-ip mono">{item.addr}</div>
+                      <div className="addr-item-hint">{item.hint}</div>
+                    </button>
+                  );
+                };
+
+                if (usefulAddrs.length === 0 && hiddenAddrs.length === 0) {
+                  return (
+                    <span className="field-hint">
+                      未检测到可用局域网网卡。同网好友仍可点击「扫描局域网」自动发现，或本机测试连接{" "}
+                      <span className="mono">127.0.0.1:{hostStatus.listen_v4_port}</span>
+                    </span>
+                  );
+                }
+
+                return (
+                  <div className="addr-stack">
+                    {usefulAddrs.length > 0 ? (
+                      usefulAddrs.map((item, idx) => renderAddrCard(item, "addr-main", idx))
+                    ) : (
+                      <span className="field-hint">
+                        当前未检测到常规物理局域网地址，建议直接复制上方「房间口令」给好友。
+                      </span>
+                    )}
+
+                    {hiddenAddrs.length > 0 && (
+                      <div className="addr-noise-wrap">
+                        <button
+                          type="button"
+                          className="addr-noise-toggle"
+                          onClick={() => setShowHiddenAddrs((v) => !v)}
+                        >
+                          <span>
+                            {showHiddenAddrs ? "收起" : "已自动隐藏"} {hiddenAddrs.length} 个虚拟机 / 内部 / 映射地址（好友通常无法直连）
+                          </span>
+                          {showHiddenAddrs ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </button>
+
+                        {showHiddenAddrs && (
+                          <div className="addr-stack" style={{ marginTop: 8 }}>
+                            {hiddenAddrs.map((item, idx) => renderAddrCard(item, "addr-noise", idx))}
+                          </div>
                         )}
-                        <span className="addr-kind">{c.kind}</span>
-                        <span>{isCopied ? "已复制" : c.addr}</span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </section>
 
             <section className="surface-box">

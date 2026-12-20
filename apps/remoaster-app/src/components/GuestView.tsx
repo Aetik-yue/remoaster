@@ -130,7 +130,7 @@ export const GuestView: React.FC<GuestViewProps> = ({
               disabled={busy}
               onClick={onDisconnect}
             >
-              <Unplug size={14} /> 断开联机
+              <Unplug size={14} /> {busy ? "断开中..." : "断开联机"}
             </button>
           </div>
 
@@ -332,6 +332,7 @@ export const GuestView: React.FC<GuestViewProps> = ({
                     <span className="lan-room-host">房主：{r.host_name}</span>
                   </div>
                   <div className="lan-room-right">
+                    <span className="chip green">同局域网 · 点击加入</span>
                     <span className="chip">
                       {r.occupied_seats}/{r.max_seats} 人
                     </span>
@@ -353,7 +354,7 @@ export const GuestView: React.FC<GuestViewProps> = ({
             <input
               type="text"
               className="hw-input mono flex-1"
-              placeholder="192.168.1.50:47891 或 [IPv6]:47891"
+              placeholder="粘贴房主「推荐」局域网地址，如 192.168.1.50:47891"
               value={directAddr}
               onChange={(e) => setDirectAddr(e.target.value)}
               onKeyDown={(e) => {
@@ -371,6 +372,9 @@ export const GuestView: React.FC<GuestViewProps> = ({
               直连加入
             </button>
           </div>
+          <span className="field-hint" style={{ lineHeight: 1.55 }}>
+            仅适合同路由器/同宿舍直连，请向房主索要带「推荐」标签的地址（不要填虚拟机网卡）；异地联机请直接使用右侧「粘贴房间口令一键加入」。
+          </span>
         </section>
 
         <section className="workbench-col with-divider">

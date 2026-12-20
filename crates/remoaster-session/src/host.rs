@@ -13,12 +13,14 @@ use remoaster_media::{
     HostVideoPipeline, VideoCaptureMode,
 };
 use remoaster_net::{
-    AimdController, HostNetEvent, HostNetHandle, SessionId, collect_local_candidates,
-    default_discovery_port, run_lan_broadcaster, start_host_network,
+    AimdController, AnnotatedLocalAddr, HostNetEvent, HostNetHandle, SessionId,
+    collect_annotated_local_addrs, collect_local_candidates, default_discovery_port,
+    run_lan_broadcaster, start_host_network,
 };
 use remoaster_proto::{
-    AppMessage, AudioFramePacket, AudioMuteReason, ControlMessage, LanBeacon, MAX_SEATS,
-    MAX_VIDEO_SLICE_BYTES, NetPathKind, NormalizedRect, SeatId, VideoCodec, slice_video_frame,
+    AppMessage, AudioFramePacket, AudioMuteReason, CandidateKind, ControlMessage, LanBeacon,
+    MAX_SEATS, MAX_VIDEO_SLICE_BYTES, NetPathKind, NormalizedRect, SeatId, VideoCodec,
+    slice_video_frame,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -271,12 +273,14 @@ pub fn start_host_session(
     let mut panic_hotkey = GlobalPanicHotkey::start(panic_tx);
 
     let local_addrs = collect_local_candidates(net.local_v4_port(), net.local_v6_port());
+    let annotated_addrs = collect_annotated_local_addrs(net.local_v4_port(), net.local_v6_port());
     let init_snapshot = HostStatusSnapshot {
         running: true,
         room_name: config.room_name.clone(),
         listen_v4_port: net.local_v4_port(),
         listen_v6_port: net.local_v6_port(),
         local_addrs,
+        annotated_addrs,
         requires_pin: config.pin.as_ref().is_some_and(|p| !p.trim().is_empty()),
         encoder: Some(enc_info),
         vigem: vigem_status.clone(),
@@ -361,10 +365,31 @@ pub fn start_host_session(
                     match cmd {
                         HostCmd::CreateInviteToken(reply) => {
                             let res = net.create_invite_token(&config.stun_servers).await.map(|(tok, rep)| {
+                                let mut annotated = collect_annotated_local_addrs(
+                                    net.local_v4_port(),
+                                    net.local_v6_port(),
+                                );
+                                for cand in &rep.candidates {
+                                    if cand.kind == CandidateKind::StunMapped
+                                        && !annotated.iter().any(|a| a.addr == cand.addr)
+                                    {
+                                        annotated.push(AnnotatedLocalAddr {
+                                            addr: cand.addr,
+                                            kind: CandidateKind::StunMapped,
+                                            interface_name: "公网 NAT 出口".into(),
+                                            label: "STUN 公网映射".into(),
+                                            hint: "供房间口令与 P2P 打洞自动使用，通常无需手动复制给好友"
+                                                .into(),
+                                            recommended: false,
+                                            is_virtual_noise: true,
+                                        });
+                                    }
+                                }
                                 let mut st = latest_status_bg.lock();
                                 st.invite_token = Some(tok);
                                 st.nat_type = Some(rep.nat_type);
                                 st.local_addrs = rep.candidates.clone();
+                                st.annotated_addrs = annotated;
                                 let snap = st.clone();
                                 let _ = ui_tx.send(SessionEvent::HostUpdated(snap.clone()));
                                 snap

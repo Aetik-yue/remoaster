@@ -111,7 +111,7 @@ pub enum GuestNetEvent {
 #[derive(Clone)]
 pub struct GuestNetHandle {
     outbound_tx: mpsc::UnboundedSender<AppMessage>,
-    shutdown_tx: mpsc::Sender<()>,
+    shutdown_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
     session_id: u32,
     path_kind: NetPathKind,
@@ -134,10 +134,20 @@ impl GuestNetHandle {
         let _ = self.outbound_tx.send(AppMessage::Control(
             remoaster_proto::ControlMessage::Leave,
         ));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = self.shutdown_tx.send(()).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = self.shutdown_tx.send(true);
         let mut done = self.done_rx.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&d| d)).await;
+        if *done.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(1000), async {
+            while done.changed().await.is_ok() {
+                if *done.borrow() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -694,7 +704,7 @@ async fn run_guest_connect(
     );
 
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
-    let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
 
     let _ = evt_tx.send(GuestNetEvent::Connected {
@@ -721,12 +731,21 @@ async fn run_guest_connect(
         let mut jitter_ms = 0.0f32;
 
         loop {
+            if *shutdown_rx.borrow() {
+                let _ = evt_tx.send(GuestNetEvent::Disconnected {
+                    reason: "disconnected locally".into(),
+                });
+                break;
+            }
             tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    let _ = evt_tx.send(GuestNetEvent::Disconnected {
-                        reason: "disconnected locally".into(),
-                    });
-                    break;
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        let _ = evt_tx.send(GuestNetEvent::Disconnected {
+                            reason: "disconnected locally".into(),
+                        });
+                        break;
+                    }
                 }
                 _ = ping_interval.tick() => {
                     if last_rx.elapsed() > GUEST_IDLE_TIMEOUT {
@@ -814,8 +833,14 @@ async fn run_guest_connect(
         drop(out_tx_loop);
         drop(pkt_rx);
         sock.shutdown();
-        reader_guard.shutdown().await;
-        let _ = outbound_handle.await;
+        let _ = tokio::time::timeout(Duration::from_millis(400), reader_guard.shutdown()).await;
+        let mut outbound_handle = outbound_handle;
+        if tokio::time::timeout(Duration::from_millis(300), &mut outbound_handle)
+            .await
+            .is_err()
+        {
+            outbound_handle.abort();
+        }
         drop(_identity_lease);
         let _ = done_tx.send(true);
     });

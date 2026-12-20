@@ -1,5 +1,6 @@
 use remoaster_input::{KeyboardGamepadMap, VigemDriverStatus};
 use remoaster_media::EncoderInfo;
+use remoaster_net::AnnotatedLocalAddr;
 use remoaster_proto::{
     AudioMuteReason, CandidateAddr, NatType, NetPathKind, SeatId,
 };
@@ -112,6 +113,7 @@ pub struct HostStatusSnapshot {
     pub listen_v4_port: u16,
     pub listen_v6_port: Option<u16>,
     pub local_addrs: Vec<CandidateAddr>,
+    pub annotated_addrs: Vec<AnnotatedLocalAddr>,
     pub requires_pin: bool,
     pub encoder: Option<EncoderInfo>,
     pub vigem: VigemDriverStatus,

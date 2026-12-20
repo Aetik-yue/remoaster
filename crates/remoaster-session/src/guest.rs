@@ -83,7 +83,7 @@ impl GuestSessionHandle {
     pub async fn disconnect(&self) {
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(GuestCmd::Disconnect(tx)).is_ok() {
-            let _ = rx.await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
         }
     }
 }
@@ -210,7 +210,7 @@ fn spawn_guest_session(
     let frames_received = Arc::new(AtomicU32::new(0));
     let audio_received = Arc::new(AtomicU32::new(0));
 
-    let (player_opt, frame_tx_opt, audio_player_opt, decode_stop, decode_thread) =
+    let (player_opt, mut frame_tx_opt, audio_player_opt, decode_stop, decode_exited, decode_thread) =
         if !config.headless {
             let player = Arc::new(Mutex::new(MediaGuestPlayer::launch(
                 "Remoaster 播放窗口".into(),
@@ -225,16 +225,27 @@ fn spawn_guest_session(
             let audio_player = AudioPlayer::start().ok();
             let (ftx, frx) = bounded::<AssembledFrame>(16);
             let stop_dec = Arc::new(AtomicBool::new(false));
+            let dec_exited = Arc::new(AtomicBool::new(false));
+            decoder.set_cancel_flag(Arc::clone(&stop_dec));
 
             let player_dec = Arc::clone(&player);
             let status_dec = Arc::clone(&latest_status);
             let stop_dec_bg = Arc::clone(&stop_dec);
+            let dec_exited_bg = Arc::clone(&dec_exited);
 
             let th = std::thread::spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _exit_guard = ExitGuard(dec_exited_bg);
+
                 let mut frames_in_sec = 0u32;
                 let mut fps_start = Instant::now();
                 let mut pending: VecDeque<AssembledFrame> = VecDeque::with_capacity(16);
-                while !stop_dec_bg.load(Ordering::Relaxed) {
+                while !stop_dec_bg.load(Ordering::Acquire) {
                     if pending.is_empty() {
                         match frx.recv_timeout(Duration::from_millis(20)) {
                             Ok(frame) => pending.push_back(frame),
@@ -253,7 +264,9 @@ fn spawn_guest_session(
                     }
 
                     let mut latest_decoded = None;
-                    while let Some(frame) = pending.pop_front() {
+                    while !stop_dec_bg.load(Ordering::Acquire)
+                        && let Some(frame) = pending.pop_front()
+                    {
                         let t0 = Instant::now();
                         if let Ok(Some(decoded)) = decoder.decode_frame(&frame.data) {
                             let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -270,6 +283,9 @@ fn spawn_guest_session(
                             }
                             latest_decoded = Some(decoded);
                         }
+                        if stop_dec_bg.load(Ordering::Acquire) {
+                            break;
+                        }
                         while let Ok(newer) = frx.try_recv() {
                             pending.push_back(newer);
                         }
@@ -278,7 +294,9 @@ fn spawn_guest_session(
                         }
                     }
 
-                    if let Some(decoded) = latest_decoded {
+                    if !stop_dec_bg.load(Ordering::Acquire)
+                        && let Some(decoded) = latest_decoded
+                    {
                         let hud = build_hud_stats(&status_dec.lock());
                         let p = player_dec.lock();
                         p.update_hud(hud);
@@ -292,10 +310,11 @@ fn spawn_guest_session(
                 Some(ftx),
                 audio_player,
                 Some(stop_dec),
+                Some(dec_exited),
                 Some(th),
             )
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<GuestCmd>();
@@ -340,6 +359,7 @@ fn spawn_guest_session(
 
         loop {
             tokio::select! {
+                biased;
                 cmd_opt = cmd_rx.recv() => {
                     let Some(cmd) = cmd_opt else {
                         net.disconnect().await;
@@ -699,22 +719,49 @@ fn spawn_guest_session(
             }
         }
 
-        // Teardown
-        if let Some(idx) = xinput_idx {
-            set_xinput_rumble(idx, 0, 0);
+        // Teardown: signal all worker threads to stop in parallel BEFORE waiting,
+        // and offload blocking joins to spawn_blocking so Tokio workers never stall.
+        drop(frame_tx_opt.take());
+        if let Some(ref stop_dec) = decode_stop {
+            stop_dec.store(true, Ordering::Release);
         }
-        if let Some(stop_dec) = decode_stop {
-            stop_dec.store(true, Ordering::Relaxed);
+        if let Some(ref p) = player_opt {
+            p.lock().request_close();
         }
-        if let Some(th) = decode_thread {
-            let _ = th.join();
+        if let Some(ref ap) = audio_player {
+            ap.request_stop();
         }
-        if let Some(p) = player_opt {
-            p.lock().close();
-        }
-        if let Some(mut ap) = audio_player.take() {
-            ap.stop();
-        }
+
+        let ap_owned = audio_player.take();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                if let Some(idx) = xinput_idx {
+                    set_xinput_rumble(idx, 0, 0);
+                }
+                if let Some(th) = decode_thread {
+                    if let Some(exited) = decode_exited {
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if exited.load(Ordering::Acquire) {
+                            let _ = th.join();
+                        }
+                    } else {
+                        let _ = th.join();
+                    }
+                }
+                if let Some(p) = player_opt {
+                    p.lock().close();
+                }
+                if let Some(mut ap) = ap_owned {
+                    ap.stop();
+                }
+            }),
+        )
+        .await;
+
         let mut st = latest_bg.lock();
         st.connected = false;
         let _ = ui_tx.send(SessionEvent::GuestUpdated(st.clone()));

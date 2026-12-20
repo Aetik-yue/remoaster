@@ -13,6 +13,7 @@ interface ConsoleRailProps {
   guestStatus: GuestStatusSnapshot | null;
   appVersion: string;
   hasUpdate: boolean;
+  busy: boolean;
   onPanicRevoke: () => void;
   onDisconnectGuest: () => void;
 }
@@ -25,6 +26,7 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
   guestStatus,
   appVersion,
   hasUpdate,
+  busy,
   onPanicRevoke,
   onDisconnectGuest,
 }) => {
@@ -156,9 +158,10 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
                 type="button"
                 className="btn btn-danger btn-sm"
                 style={{ width: "100%", marginTop: 4 }}
+                disabled={busy}
                 onClick={onDisconnectGuest}
               >
-                <Unplug size={13} /> 断开连接
+                <Unplug size={13} /> {busy ? "断开中..." : "断开连接"}
               </button>
             </div>
 
@@ -167,6 +170,7 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
+                disabled={busy}
                 onClick={onDisconnectGuest}
                 title="断开连接"
                 aria-label="断开连接"
@@ -177,7 +181,7 @@ export const ConsoleRail: React.FC<ConsoleRailProps> = ({
           </div>
         ) : (
           <div className="sidebar-footnote">
-            智能直连 · 免驱动加速 · v{appVersion || "0.1.6"}
+            智能直连 · 免驱动加速 · v{appVersion || "0.1.7"}
           </div>
         )}
       </div>

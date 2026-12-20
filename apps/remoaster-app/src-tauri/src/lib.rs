@@ -113,6 +113,26 @@ fn build_relay_status(
     }
 }
 
+async fn cleanup_guest_relay_on_disconnect(
+    app: Option<&AppHandle>,
+    relay_host: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_guest: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_host_message: &Arc<Mutex<String>>,
+    relay_config: &Arc<Mutex<RelayConfig>>,
+) -> Option<RelayStatusSnapshot> {
+    // Take and release the mutex guard BEFORE stopping the sidecar or calling build_relay_status,
+    // avoiding a same-thread re-entrant Mutex deadlock when build_relay_status locks relay_guest.
+    let guard = relay_guest.lock().take()?;
+    stop_relay_guard_async(guard).await;
+    Some(build_relay_status(
+        app,
+        relay_host,
+        relay_guest,
+        relay_host_message,
+        relay_config,
+    ))
+}
+
 fn emit_relay_status(app: &AppHandle, state: &AppState) {
     let snap = build_relay_status(
         Some(app),
@@ -124,16 +144,44 @@ fn emit_relay_status(app: &AppHandle, state: &AppState) {
     let _ = app.emit("relay-status", &snap);
 }
 
+async fn stop_relay_guard_async(mut guard: RelayProcessGuard) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1200),
+        tokio::task::spawn_blocking(move || {
+            guard.stop();
+        }),
+    )
+    .await;
+}
+
 fn stop_relay_guards(
     relay_host: &Arc<Mutex<Option<RelayProcessGuard>>>,
     relay_guest: &Arc<Mutex<Option<RelayProcessGuard>>>,
     relay_host_message: &Arc<Mutex<String>>,
 ) {
-    if let Some(mut g) = relay_host.lock().take() {
+    let host_guard = relay_host.lock().take();
+    if let Some(mut g) = host_guard {
         g.stop();
     }
-    if let Some(mut g) = relay_guest.lock().take() {
+    let guest_guard = relay_guest.lock().take();
+    if let Some(mut g) = guest_guard {
         g.stop();
+    }
+    *relay_host_message.lock() = "未启用".into();
+}
+
+async fn stop_relay_guards_async(
+    relay_host: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_guest: &Arc<Mutex<Option<RelayProcessGuard>>>,
+    relay_host_message: &Arc<Mutex<String>>,
+) {
+    let host_guard = relay_host.lock().take();
+    if let Some(g) = host_guard {
+        stop_relay_guard_async(g).await;
+    }
+    let guest_guard = relay_guest.lock().take();
+    if let Some(g) = guest_guard {
+        stop_relay_guard_async(g).await;
     }
     *relay_host_message.lock() = "未启用".into();
 }
@@ -215,7 +263,7 @@ async fn stop_active_sessions(state: &AppState) {
     if let Some(g) = prev_guest {
         g.disconnect().await;
     }
-    stop_relay_guards(&state.relay_host, &state.relay_guest, &state.relay_host_message);
+    stop_relay_guards_async(&state.relay_host, &state.relay_guest, &state.relay_host_message).await;
 }
 
 async fn host_start_inner(
@@ -241,7 +289,8 @@ async fn host_start(
 
     // Automatically generate the shareable room code and start the driverless backup channel
     // so ordinary users don't have to click extra buttons or configure port forwarding.
-    if let Some(handle) = state.host.lock().clone() {
+    let host_handle = state.host.lock().clone();
+    if let Some(handle) = host_handle {
         let room_salt = handle.room_salt();
         let host_pubkey = handle.host_pubkey();
         let relay_cfg = state.relay_config.lock().clone();
@@ -314,8 +363,9 @@ async fn host_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
     if let Some(h) = prev {
         h.stop().await;
     }
-    if let Some(mut g) = state.relay_host.lock().take() {
-        g.stop();
+    let relay_guard = state.relay_host.lock().take();
+    if let Some(g) = relay_guard {
+        stop_relay_guard_async(g).await;
     }
     *state.relay_host_message.lock() = "未启用".into();
     emit_relay_status(&app, &state);
@@ -628,8 +678,9 @@ async fn guest_join_smart(
             Ok(snap)
         }
         Err(err) => {
-            if let Some(mut g) = state.relay_guest.lock().take() {
-                g.stop();
+            let rg = state.relay_guest.lock().take();
+            if let Some(g) = rg {
+                stop_relay_guard_async(g).await;
             }
             emit_relay_status(&app, &state);
             Err(friendly_connect_error(&err))
@@ -732,8 +783,9 @@ async fn guest_disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<
     if let Some(g) = prev {
         g.disconnect().await;
     }
-    if let Some(mut rg) = state.relay_guest.lock().take() {
-        rg.stop();
+    let rg = state.relay_guest.lock().take();
+    if let Some(rg) = rg {
+        stop_relay_guard_async(rg).await;
     }
     emit_relay_status(&app, &state);
     Ok(())
@@ -893,16 +945,15 @@ pub fn run() {
                 while let Some(ev) = ui_rx.recv().await {
                     if let SessionEvent::GuestUpdated(ref snap) = ev
                         && !snap.connected
-                        && let Some(mut g) = relay_guest_events.lock().take()
-                    {
-                        g.stop();
-                        let status = build_relay_status(
+                        && let Some(status) = cleanup_guest_relay_on_disconnect(
                             Some(&app_handle),
                             &relay_host_events,
                             &relay_guest_events,
                             &relay_msg_events,
                             &relay_cfg_events,
-                        );
+                        )
+                        .await
+                    {
                         let _ = app_handle.emit("relay-status", &status);
                     }
                     let _ = app_handle.emit("session-event", &ev);
@@ -1031,5 +1082,42 @@ mod tests {
 
         stop_active_sessions(&state).await;
         assert!(state.host.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn guest_relay_disconnect_cleanup_does_not_reentrant_deadlock() {
+        let Some(exe) = resolve_easytier_exe(None) else {
+            panic!("bundled easytier-core.exe missing from resources/easytier/");
+        };
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let state = AppState::new(ui_tx);
+        let fwd_port = relay::allocate_local_udp_port().unwrap();
+        let args = relay::build_guest_relay_args(
+            &[0x11; 16],
+            &[0x22; 32],
+            &[0x33; 32],
+            fwd_port,
+            47891,
+            &["tcp://127.0.0.1:9".to_string()],
+        );
+        let guard = relay::RelayProcessGuard::spawn_for_test(&exe, &args).unwrap();
+        *state.relay_guest.lock() = Some(guard);
+
+        let snap = tokio::time::timeout(
+            Duration::from_secs(3),
+            cleanup_guest_relay_on_disconnect(
+                None,
+                &state.relay_host,
+                &state.relay_guest,
+                &state.relay_host_message,
+                &state.relay_config,
+            ),
+        )
+        .await
+        .expect("cleanup_guest_relay_on_disconnect must not deadlock on relay_guest mutex")
+        .expect("expected relay status snapshot after stopping active guest relay");
+
+        assert!(!snap.guest_active);
+        assert!(state.relay_guest.lock().is_none());
     }
 }

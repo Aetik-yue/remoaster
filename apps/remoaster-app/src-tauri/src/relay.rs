@@ -273,9 +273,20 @@ impl RelayProcessGuard {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_for_test(exe_path: &Path, args: &[String]) -> Result<Self, String> {
+        Self::spawn(exe_path, args, None)
+    }
+
     pub fn stop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 

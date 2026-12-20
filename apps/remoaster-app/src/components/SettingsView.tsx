@@ -123,7 +123,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="surface-head">
           <div className="row" style={{ gap: 8 }}>
             <span className="surface-title">软件版本与自动更新</span>
-            <span className="chip mono">当前 v{appVersion || "0.1.6"}</span>
+            <span className="chip mono">当前 v{appVersion || "0.1.7"}</span>
             {updateInfo?.has_update ? (
               <span className="chip amber">发现新版本 v{updateInfo.latest_version}</span>
             ) : updateInfo ? (

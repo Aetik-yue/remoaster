@@ -11,8 +11,8 @@ pub mod stun;
 
 pub use aimd::AimdController;
 pub use candidates::{
-    collect_local_candidates, compute_punch_mac, derive_relay_credentials,
-    derive_relay_guest_octet, pick_primary_local_ipv4,
+    AnnotatedLocalAddr, collect_annotated_local_addrs, collect_local_candidates, compute_punch_mac,
+    derive_relay_credentials, derive_relay_guest_octet, pick_primary_local_ipv4,
 };
 pub use crypto::{EncryptedChannel, PeerKeypair, ReplayWindow};
 pub use discovery::{DiscoveredRoom, default_discovery_port, run_lan_broadcaster, scan_lan_rooms};

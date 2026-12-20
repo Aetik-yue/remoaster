@@ -20,7 +20,9 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
-use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
     SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
@@ -160,6 +162,7 @@ pub enum AudioCaptureEvent {
 
 pub struct AudioCapturer {
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<AudioCaptureEvent>,
 }
@@ -167,15 +170,25 @@ pub struct AudioCapturer {
 impl AudioCapturer {
     pub fn start(target: AudioCaptureTarget) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let exited_bg = Arc::clone(&exited);
         let (tx, rx) = unbounded();
         let handle = std::thread::spawn(move || {
+            struct ExitGuard(Arc<AtomicBool>);
+            impl Drop for ExitGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _guard = ExitGuard(exited_bg);
             if let Err(e) = run_capture_loop(target, stop_bg, &tx) {
                 let _ = tx.send(AudioCaptureEvent::Error(e.to_string()));
             }
         });
         Self {
             stop,
+            exited,
             handle: Some(handle),
             rx,
         }
@@ -185,10 +198,22 @@ impl AudioCapturer {
         &self.rx
     }
 
+    /// Signals the audio capture thread to stop without blocking.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
+            // If an external WASAPI driver stalls inside client.Stop(), detach instead of freezing the UI.
         }
     }
 }
@@ -447,6 +472,7 @@ pub struct AudioPlayer {
     ring: Arc<Mutex<VecDeque<f32>>>,
     decoder: Arc<Mutex<OpusAudioDecoder>>,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -455,10 +481,19 @@ impl AudioPlayer {
         let decoder = Arc::new(Mutex::new(OpusAudioDecoder::new()?));
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_FRAME_FLOATS * 8)));
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
 
         let ring_bg = Arc::clone(&ring);
         let stop_bg = Arc::clone(&stop);
+        let exited_bg = Arc::clone(&exited);
         let handle = std::thread::spawn(move || {
+            struct ExitGuard(Arc<AtomicBool>);
+            impl Drop for ExitGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _guard = ExitGuard(exited_bg);
             let _ = run_render_loop(ring_bg, stop_bg);
         });
 
@@ -466,6 +501,7 @@ impl AudioPlayer {
             ring,
             decoder,
             stop,
+            exited,
             handle: Some(handle),
         })
     }
@@ -506,10 +542,22 @@ impl AudioPlayer {
         }
     }
 
+    /// Signals the audio render thread to stop without blocking.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !self.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
+            // If an external WASAPI driver stalls inside client.Stop(), detach instead of freezing the UI.
         }
     }
 }
@@ -522,7 +570,18 @@ impl Drop for AudioPlayer {
 
 fn run_render_loop(ring: Arc<Mutex<VecDeque<f32>>>, stop: Arc<AtomicBool>) -> Result<(), MediaError> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        struct ComUninitGuard(bool);
+        impl Drop for ComUninitGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComUninitGuard(com_inited);
         let _ = SetThreadPriority(
             windows::Win32::System::Threading::GetCurrentThread(),
             THREAD_PRIORITY_HIGHEST,

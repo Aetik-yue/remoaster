@@ -510,3 +510,82 @@ async fn relay_override_path_caps_host_bitrate_and_verifies_host_pubkey() {
     guest.disconnect().await;
     host.stop().await;
 }
+
+#[tokio::test]
+async fn non_headless_guest_disconnect_is_fast_idempotent_and_never_hangs() {
+    let host = start_host_session(
+        HostConfig {
+            room_name: "DisconnectRegression".into(),
+            port: Some(0),
+            pin: None,
+            capture: CaptureSourceConfig::HeadlessSynthetic,
+            audio: AudioSourceConfig::SystemLoopback,
+            quality: QualityPreset::P720Fps30,
+            bitrate_kbps: 3500,
+            host_occupies_p1: true,
+            enable_fec: true,
+            enable_aimd: true,
+            stun_servers: vec!["127.0.0.1:9".into()],
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .expect("host should start");
+    let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.snapshot().listen_v4_port);
+
+    // Two consecutive non-headless cycles (real D3D11 player window + MFT decoder + WASAPI audio),
+    // including pointer-lock teardown and double-disconnect idempotency.
+    for round in 1..=2 {
+        let guest = start_guest_direct(
+            vec![host_addr],
+            GuestJoinConfig {
+                nickname: format!("WinGuest{round}"),
+                pin: None,
+                selected_xinput_index: None,
+                keyboard_gamepad_enabled: true,
+                headless: false,
+                ..Default::default()
+            },
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .expect("non-headless guest should join");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if round == 2 {
+            guest.set_pointer_lock(true);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(guest.frames_received() >= 3, "round {round} expected decoded frames");
+
+        tokio::time::timeout(Duration::from_secs(3), guest.disconnect())
+            .await
+            .unwrap_or_else(|_| panic!("round {round} guest.disconnect() hung >3s"));
+        assert!(!guest.snapshot().connected);
+
+        // Second disconnect call must be an instant no-op.
+        tokio::time::timeout(Duration::from_millis(200), guest.disconnect())
+            .await
+            .expect("second disconnect call should return immediately");
+    }
+
+    // Disconnecting after the host has already stopped must also complete cleanly.
+    let guest = start_guest_direct(
+        vec![host_addr],
+        GuestJoinConfig {
+            nickname: "PostStopGuest".into(),
+            headless: false,
+            selected_xinput_index: None,
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .await
+    .expect("guest should join before host stop");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    host.stop().await;
+
+    tokio::time::timeout(Duration::from_secs(3), guest.disconnect())
+        .await
+        .expect("guest.disconnect() after host.stop() must not hang");
+    assert!(!guest.snapshot().connected);
+}

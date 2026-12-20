@@ -1458,6 +1458,132 @@ code {
   gap: 7px;
 }
 
+.addr-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.addr-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.addr-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.addr-item.recommended {
+  border-color: rgba(34, 197, 94, 0.42);
+  background: linear-gradient(135deg, var(--green-soft), var(--bg-input) 65%);
+}
+
+.addr-item.recommended:hover {
+  border-color: rgba(34, 197, 94, 0.68);
+}
+
+.addr-item.noise {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.addr-item.noise:hover {
+  opacity: 0.95;
+}
+
+.addr-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.addr-item-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.addr-item-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.addr-item-iface {
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addr-item-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.addr-item-copy.copied {
+  color: var(--green-text);
+  font-weight: 600;
+}
+
+.addr-item-ip {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.addr-item-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.addr-noise-wrap {
+  margin-top: 2px;
+}
+
+.addr-noise-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.addr-noise-toggle:hover {
+  color: var(--text-secondary);
+  border-color: var(--border-strong);
+  background: var(--bg-nav-hover);
+}
+
 .addr-btn {
   display: inline-flex;
   align-items: center;

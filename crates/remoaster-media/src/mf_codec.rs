@@ -1,4 +1,6 @@
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Graphics::Direct3D11::{
@@ -11,8 +13,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_EVENT_FLAG_NONE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
+    IMFSample, IMFTransform, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
@@ -187,6 +189,7 @@ struct MftDriver {
     need_input_budget: usize,
     have_output_budget: usize,
     mft_provides_output: bool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl MftDriver {
@@ -209,7 +212,46 @@ impl MftDriver {
                 need_input_budget: if is_async { 0 } else { usize::MAX },
                 have_output_budget: 0,
                 mft_provides_output: false,
+                cancel: None,
             })
+        }
+    }
+
+    fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Waits for the next async MFT event with a bounded deadline and cancellation check,
+    /// preventing indefinite hangs during teardown or stalled hardware MFTs.
+    unsafe fn wait_next_event_type(
+        &self,
+        ev_gen: &IMFMediaEventGenerator,
+        max_wait: Duration,
+    ) -> Result<Option<u32>, MediaError> {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.is_cancelled() {
+                return Ok(None);
+            }
+            match unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(ev) => {
+                    let ty = unsafe { ev.GetType()? };
+                    return Ok(Some(ty));
+                }
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(MediaError::Win(e)),
+            }
         }
     }
 
@@ -262,15 +304,18 @@ impl MftDriver {
                 self.drain_ready_events();
                 let mut spins = 0;
                 while self.need_input_budget == 0 && spins < 32 {
-                    let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE)?;
-                    if let Ok(ty) = ev.GetType() {
-                        self.record_event_type(ty);
-                    }
+                    let Some(ty) =
+                        self.wait_next_event_type(&ev_gen, Duration::from_millis(400))?
+                    else {
+                        return Ok(());
+                    };
+                    self.record_event_type(ty);
                     spins += 1;
                 }
-                if self.need_input_budget > 0 {
-                    self.need_input_budget -= 1;
+                if self.need_input_budget == 0 {
+                    return Ok(());
                 }
+                self.need_input_budget -= 1;
             }
             self.mft.ProcessInput(0, sample, 0)?;
             Ok(())
@@ -292,10 +337,13 @@ impl MftDriver {
                     return Ok(results);
                 }
 
-                // Async MFT: wait for output or priming NeedInput
+                // Async MFT: wait for output or priming NeedInput with bounded timeout + cancel check
                 for _ in 0..8 {
-                    let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE)?;
-                    let ty = ev.GetType()?;
+                    let Some(ty) =
+                        self.wait_next_event_type(&ev_gen, Duration::from_millis(300))?
+                    else {
+                        break;
+                    };
                     self.record_event_type(ty);
                     self.drain_ready_events();
 
@@ -787,6 +835,10 @@ impl MfH264Decoder {
 
     pub fn backend_name(&self) -> &str {
         &self.backend_name
+    }
+
+    pub fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.driver.set_cancel_flag(cancel);
     }
 
     pub fn decode_frame(&mut self, annex_b: &[u8]) -> Result<Option<DecodedVideoFrame>, MediaError> {
